@@ -69,6 +69,7 @@ typedef struct {
     uint8_t u, v, w;                // MTLSamplerAddressMode
     uint8_t border;                 // MTLSamplerBorderColor
     uint8_t srgb;                   // sample through an sRGB view
+    uint8_t compare;                // depth compare sampling (shadow maps): MTLCompareFunction + 1, 0 = off
     float lod_bias, max_level;      // max_level: the most detailed level used (D3D MAXMIPLEVEL)
 } MtlSampler;
 void mtlr_set_texture(int stage, int slot, MtlTex t, const MtlSampler *s);   // stage SM3_STAGE_*
@@ -76,6 +77,7 @@ typedef struct { uint8_t stream, offset, format, usage, index; } MtlVertexElemen
 uint32_t mtlr_vertex_layout(const MtlVertexElement *e, int n);   // interned id
 void mtlr_set_shaders(uint32_t vs_hash, uint32_t ps_hash, uint32_t layout);
 void mtlr_set_consts(int stage, int first, const float *v, int count);   // float4 registers
+void mtlr_set_bools(int stage, const uint32_t b[16]);                    // bool registers (0 / 1 each)
 void mtlr_set_alpha_test(int func, int ref);                              // MTLCompareFunction (Always = off), 0..255
 void mtlr_set_stream(int i, uint32_t guest_addr, uint32_t stride, uint32_t instance_rate);   // rate 0 = per vertex
 void mtlr_set_indices(uint32_t guest_addr, int bytes_per_index);
@@ -88,6 +90,10 @@ enum { MTLR_CLEAR_COLOR = 1, MTLR_CLEAR_DEPTH = 2, MTLR_CLEAR_STENCIL = 4 };
 void mtlr_clear(int flags, const float color[4], float depth, uint8_t stencil);   // the current targets, scissored to the viewport
 void mtlr_copy(MtlTex src, const int src_rect[4], MtlTex dst, const int dst_rect[4], int linear);   // rects x0,y0,x1,y1
 void mtlr_wait_idle(void);
+// multisample resolve (rects x0,y0,x1,y1; mtlr_copy does it too when the source is multisampled) and the largest
+// sample count up to `want` the GPU supports
+void mtlr_resolve(MtlTex src, const int src_rect[4], MtlTex dst, const int dst_rect[4]);
+int mtlr_max_samples(int want);
 uint64_t mtlr_fence(void);        // submit the work so far; a fence completing when the GPU has done it
 int mtlr_fence_done(uint64_t fence);           // the GPU has finished everything submitted
 
@@ -119,6 +125,9 @@ void mtlr_tex_download(MtlTex t, int face, int level, void *dst, uint32_t pitch)
 void mtlr_frame_stats(double *pso_ms, int *pso_n, double *drawable_ms);
 // build the pipelines recorded by earlier runs (<data dir>/pipelines_v2.bin) in the background; after mtlr_load_shaders
 void mtlr_prewarm(void);
+// convert and compile, in the background, every shader dumped by earlier runs (<data dir>/shaders, mtlr_shader_add keeps
+// them), then build the recorded pipelines (mtlr_prewarm): for games whose shaders are only known at run time
+void mtlr_preload_dumped_shaders(void);
 // speculative pipelines: when the game loads a shader pair (+ its vertex layout), build it in the background against
 // the target/blend setup of that rank by use so far (0: the most used); queue rank 0 for everything first, then rank 1..
 // mtlr_speculate_config seeds a setup (weight: prior use count)
@@ -135,6 +144,13 @@ double mtlr_gpu_ms(void);   // GPU time of the command buffers completed since t
 // returns once the GPU finished it (a lock without DISCARD / NOOVERWRITE of a buffer the GPU may still read)
 uint64_t mtlr_seq_now(void);
 void mtlr_wait_seq(uint64_t seq);
+// occlusion queries: the samples that pass the depth test in the draws between begin and end are counted into slots
+// (one per render pass the query spans; `slots`, `n` are the caller's and are filled as draws happen: n = 0 means
+// nothing was drawn). mtlr_vis_read sums them: valid once the command buffer current at mtlr_vis_end (mtlr_seq_now)
+// has completed (mtlr_fence_done); UINT64_MAX when the result was lost (read too late): treat it as visible.
+void mtlr_vis_begin(uint32_t *slots, int max, int *n);
+void mtlr_vis_end(void);
+uint64_t mtlr_vis_read(const uint32_t *slots, int n);
 // shaders as Metal source batches (mtlr_load_shaders given a folder of batch_*.metal): wait until all are compiled
 void mtlr_wait_shaders(void);
 int mtlr_init_shaders_only(void);   // the Metal device only: load and compile shaders without a game (returns 0 without Metal)

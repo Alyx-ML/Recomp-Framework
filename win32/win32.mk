@@ -31,8 +31,30 @@ GEN_CFLAGS ?= -O2 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) -Wno-taut
 TRANSLATE = $(PYTHON) $(W32)/tools/recomp_w32.py
 TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES))
 
+# DLLs that ship with the game and are recompiled with it (their imports and exports bound at startup):
+#   MODULES    = Name.dll@0xBASE ...   in load order, dependencies first; each BASE far enough from the others for
+#                                      the DLL's image (the translator applies its relocations for that base)
+#   MODULE_DIR = folder holding the DLLs at build time (at run time they are read from rt_game_dir)
+MODULES    ?=
+MODULE_DIR ?= .
+MOD_GEN    = modgen
+comma := ,
+empty :=
+space := $(empty) $(empty)
+MOD_NAMES  = $(foreach m,$(MODULES),$(firstword $(subst @, ,$(m))))
+VIA_IAT    = $(if $(MODULES),--via-iat $(subst $(space),$(comma),$(strip $(MOD_NAMES))))
+mod_cname  = $(shell echo '$(1)' | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g')
+
 gen:
-	$(TRANSLATE) $(GAME_EXE) $(GEN_DIR) $(TRANSLATE_OPTS)
+	$(TRANSLATE) $(GAME_EXE) $(GEN_DIR) $(TRANSLATE_OPTS) $(VIA_IAT)
+ifneq ($(MODULES),)
+	@mkdir -p $(MOD_GEN)
+	@set -e; for m in $(MODULES); do n=$${m%@*}; b=$${m#*@}; c=$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g'); \
+	    $(TRANSLATE) "$(MODULE_DIR)/$$n" $(MOD_GEN)/$$c --module "$$n" --base $$b $(VIA_IAT); done
+	@{ echo '#include "tables32.h"'; for n in $(MOD_NAMES); do echo "extern const RtModule rt_mod_$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g');"; done; \
+	   printf 'const RtModule *const rt_modules[] = {'; for n in $(MOD_NAMES); do printf '&rt_mod_%s, ' "$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g')"; done; echo '0};'; } > $(MOD_GEN)/modules.c.new
+	@cmp -s $(MOD_GEN)/modules.c.new $(MOD_GEN)/modules.c && rm -f $(MOD_GEN)/modules.c.new || mv $(MOD_GEN)/modules.c.new $(MOD_GEN)/modules.c
+endif
 
 GEN_SRC = $(sort $(wildcard $(GEN_DIR)/code_*.c)) $(GEN_DIR)/tables.c
 GEN_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(GEN_SRC))
@@ -43,14 +65,28 @@ $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W32)/runtime/cpu32.h $(W32)/runtime/ta
 $(BUILD)/libgame.a: $(GEN_OBJ)
 	rm -f $@; ar rcs $@ $^
 
-W32_RT_C ?= rt32.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c wmvcore.c xaudio2_9.c
+# the recompiled DLLs: modgen/<dll>/code_*.c + tables.c, and modgen/modules.c (the list)
+MOD_SRC = $(if $(MODULES),$(sort $(wildcard $(MOD_GEN)/*/code_*.c)) $(wildcard $(MOD_GEN)/*/tables.c) $(wildcard $(MOD_GEN)/modules.c))
+MOD_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(MOD_SRC))
+MOD_LIB = $(if $(MODULES),$(BUILD)/libmodules.a)
+$(BUILD)/$(MOD_GEN)/%.o: $(MOD_GEN)/%.c $(W32)/runtime/cpu32.h $(W32)/runtime/tables32.h
+	@mkdir -p $(dir $@)
+	$(CC) $(GEN_CFLAGS) -I$(dir $<) -c $< -o $@
+$(BUILD)/libmodules.a: $(MOD_OBJ)
+	rm -f $@; ar rcs $@ $^
+
+W32_RT_C ?= rt32.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c wmvcore.c xaudio2_9.c dsound.c winsock.c
 W32_RT_M ?= cocoa32.m mtl_render.m
 # the Direct3D 9 backend: dxvk (default) runs the game's D3D9 calls on DXVK + KosmicKrisp through the d3d9 bridge, for
-# prototyping; none for a game with its own native renderer (no bridge, no DXVK or Vulkan in the build or the app)
+# prototyping (RT_D3D9=metal switches to d3d9_metal.cpp at run time); metal builds only Direct3D 9 on Metal (no DXVK or
+# Vulkan in the build or the app; the game selects it with RT_D3D9=metal); none for a game with its own native renderer
 D3D9_BACKEND ?= dxvk
 ifeq ($(D3D9_BACKEND),dxvk)
-W32_RT_CPP ?= d3d9_bridge.cpp
+W32_RT_CPP ?= d3d9_bridge.cpp d3d9_metal.cpp
 D3D9_LIB    = $(DXVK_LIB)
+else ifeq ($(D3D9_BACKEND),metal)
+W32_RT_CPP ?= d3d9_bridge.cpp d3d9_metal.cpp
+D3D9_LIB    =
 else
 W32_RT_CPP ?=
 D3D9_LIB    =
@@ -89,8 +125,15 @@ $(BUILD)/game/%.o: %.c $(W32_HDR)
 
 FRAMEWORKS ?= -framework CoreFoundation -framework AppKit -framework QuartzCore -framework Metal -framework MetalKit \
               -framework AudioToolbox -framework CoreAudio -framework GameController -framework CoreHaptics
-$(BUILD)/$(APP_NAME): $(BUILD)/libgame.a $(RT_OBJ) $(GAME_OBJ) $(SM3MSL_RT)
-	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(SM3MSL_RT) $(FFMPEG_LIBS) $(FRAMEWORKS) -lc++ -o $@
+# The development binary (run straight from build/) carries an embedded Info.plist with the bundle identifier: macOS
+# keys per-app state by it, notably Metal's on-disk shader cache (<user cache dir>/<bundle id>/com.apple.metal). Without
+# one, a bare binary gets no persistent Metal cache and every run recompiles every shader (hitches all over again).
+# MetalHudEnabled makes Apple's Metal performance HUD available (hidden until shown: Cmd+Shift+H, cocoa32.m).
+$(BUILD)/dev-Info.plist: $(MAKEFILE_LIST)
+	@mkdir -p $(BUILD)
+	@printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleName</key><string>%s</string><key>MetalHudEnabled</key><true/></dict></plist>\n' "$(BUNDLE_ID)" "$(APP_NAME)" > $@
+$(BUILD)/$(APP_NAME): $(BUILD)/libgame.a $(MOD_LIB) $(RT_OBJ) $(GAME_OBJ) $(SM3MSL_RT) $(BUILD)/dev-Info.plist
+	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(if $(MOD_LIB),-Wl$(comma)-force_load$(comma)$(MOD_LIB)) $(SM3MSL_RT) $(FFMPEG_LIBS) $(FRAMEWORKS) -lc++ -Wl$(comma)-sectcreate$(comma)__TEXT$(comma)__info_plist$(comma)$(BUILD)/dev-Info.plist -o $@
 boot: $(BUILD)/$(APP_NAME) $(D3D9_LIB)
 runtime: $(RT_OBJ) $(GAME_OBJ)
 

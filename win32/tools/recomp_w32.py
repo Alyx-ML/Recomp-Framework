@@ -13,6 +13,7 @@ codegen are carried over, with the i386 differences:
   - x87 compares set the status word (C.fsw) for the fnstsw ax / sahf / test ah idioms of 32-bit MSVC code.
 
 usage: recomp_w32.py ORIG.exe OUTDIR [--native FILE] [--patches FILE] [--probes FILE] [--only ADDR,...]
+       [--module NAME.dll --base HEX] [--via-iat DLL,DLL...]
   --patches FILE: lines "ADDR C code" replace the instruction at ADDR with C; "ADDR @call N_name" turns it into a
   call to the host native N_name (which reads ARG(i) and pops its own arguments, like an import shim)
                                      [--no-abi-trim] [--jobs N]
@@ -228,7 +229,21 @@ class FuncGen:
             if mm.base or not mm.index or mm.scale != 4 or self.iat_slot(op) is not None: return None
             ta = mm.disp & 0xFFFFFFFF
             bound = self.table_limit(prev, len(prev), mm.index)
-            return self.read_table(ta, bound or 4096, bound) or None
+            tbl = self.read_table(ta, bound or 4096, bound)
+            fwd_empty = not tbl
+            if not tbl:   # index 0 never used (the code handles that case before the jump: e.g. MSVC memcpy's [eax*4+T],
+                          # eax = dst & 3 with 0 excluded): the slot holds unrelated bytes, the entries follow it
+                tbl = self.read_table(ta + 4, (bound - 1) if bound else 4096, bound)
+            if not bound or not tbl:   # MSVC memmove's backward copies index with negative values: [ecx*4 + table_end], ecx -7..0
+                k = 1
+                while k <= 16:
+                    try: t = self.pe.u32(ta - 4 * k)
+                    except (KeyError, StopIteration): break
+                    if not self.pe.is_code(t) or not self.in_region(t) or abs(t - i.address) > 0x1000: break
+                    if t not in tbl: tbl.append(t)
+                    k += 1
+            if fwd_empty and tbl and os.environ.get("RECOMP_TRACE_TABLES"): print("table-fallback: jmp at 0x%x table 0x%x -> %s" % (i.address, ta, " ".join("%x" % t for t in tbl)), flush=True)
+            return tbl or None
         r = op.reg
         for k in range(len(prev) - 1, -1, -1):
             x = prev[k]; ops = x.operands
@@ -358,7 +373,7 @@ class FuncGen:
             else: e("PUSH(c, 0x%xu); missing_func(c, 0x%xu, 0x%xu);" % (nxt, t, i.address))
             return
         slot = self.iat_slot(op)
-        if slot is not None:
+        if slot is not None and self.pe.iat[slot].split("!")[0].lower() not in VIA_IAT:
             name = self.pe.iat[slot]; self.tr.imports_used.add(name)
             e("PUSH(c, 0x%xu); I_%s(c); C.esp += 4;" % (nxt, imp_sym(name)))
             return
@@ -408,7 +423,16 @@ class FuncGen:
         if last is not None and not self.ends_block(last):
             self.e(self.tail(last.address + last.size, last.address))
         f.append("}")
-        return cache_registers(const_loads(self.pe, STACK_ACCESS.sub(r"\1s\2((uint32_t)(C.esp", "\n".join(f))))
+        # a function with catch blocks (its prologue pushes an EH handler stub): the body runs under a setjmp frame;
+        # when the runtime catches an exception for it, it longjmps here with the guest registers set for the
+        # continuation after the catch block, which is a function of its own that runs to this function's ret
+        eh = any(i.mnemonic == "push" and i.operands[0].type == X.X86_OP_IMM and (i.operands[0].imm & 0xFFFFFFFF) in self.tr.eh_stubs
+                 for i in self.ins if self.addr <= i.address < self.addr + 24)
+        wrapper = ""
+        if eh:
+            f[0] = "static void B_%x(CPU *c) {" % self.addr
+            wrapper = "\nvoid F_%x(CPU *c) { RtEh f; f.prev = rt_eh_top; f.esp = c->esp; rt_eh_top = &f; if (_setjmp(f.jb)) call_ind(c, f.cont); else B_%x(c); rt_eh_top = f.prev; }" % (self.addr, self.addr)
+        return cache_registers(const_loads(self.pe, STACK_ACCESS.sub(r"\1s\2((uint32_t)(C.esp", "\n".join(f)))) + wrapper
 
     def ends_block(self, i):
         m = i.mnemonic
@@ -499,7 +523,7 @@ class FuncGen:
                 e("{ uint32_t t = %s; switch (t) { %s default: call_ind(c, t); return; } }" % (self.rd(op, 4), cases))
                 return
             slot = self.iat_slot(op)
-            if slot is not None:
+            if slot is not None and self.pe.iat[slot].split("!")[0].lower() not in VIA_IAT:
                 name = self.pe.iat[slot]; self.tr.imports_used.add(name)
                 e("I_%s(c); C.esp += 4; return;" % imp_sym(name)); return
             e("{ uint32_t t = %s; call_ind(c, t); return; }" % self.rd(op, 4)); return
@@ -902,15 +926,27 @@ class FuncGen:
 
     def mmx(self, i, m, ops):
         if m == "emms": return True
-        if not any(self.ismm(o) for o in ops): return False
         e = self.e
         def mm(op): return "C.mm[%d]" % int(self.rn(op.reg)[2])
         def rd64(op):
             if self.ismm(op): return mm(op)
             if op.type == X.X86_OP_IMM: return "%dull" % (op.imm & 0xFFFFFFFFFFFFFFFF)
             if self.isx(op): return "%s.q[0]" % self.xmm(op)
+            if op.type == X.X86_OP_MEM: return "(uint64_t)%s" % self.rd(op, 8)
             return "(uint64_t)%s" % self.rd(op)
+        # MMX <-> SSE conversions: two int32 lanes <-> two floats (the source can be memory, so no MMX register)
+        if m == "cvtpi2ps" and len(ops) == 2 and self.isx(ops[0]):
+            X_ = self.xmm(ops[0])
+            e("{ uint64_t s_ = %s; XMM x_ = %s; x_.f[0] = (float)(int32_t)(uint32_t)s_; x_.f[1] = (float)(int32_t)(uint32_t)(s_ >> 32); %s = x_; }" % (rd64(ops[1]), X_, X_)); return True
+        if m in ("cvtps2pi", "cvttps2pi") and len(ops) == 2 and self.ismm(ops[0]):
+            src = "%s.f" % self.xmm(ops[1]) if self.isx(ops[1]) else None
+            if src is None: e("{ uint64_t q_ = %s; float f_[2]; memcpy(f_, &q_, 8);" % rd64(ops[1]))
+            else: e("{ float f_[2] = {%s[0], %s[1]};" % (src, src))
+            cv = "(uint32_t)(int32_t)f_[%d]" if m == "cvttps2pi" else "(uint32_t)(int32_t)nearbyintf(f_[%d])"
+            e("  %s = (uint64_t)%s | ((uint64_t)%s << 32); }" % (mm(ops[0]), cv % 0, cv % 1)); return True
+        if not any(self.ismm(o) for o in ops): return False
         d = ops[0]
+        if m == "movntq": e(self.wr(d, mm(ops[1]), 8)); return True
         if m in ("movd", "movq"):
             if self.ismm(d):
                 v = rd64(ops[1]) if m == "movq" or self.ismm(ops[1]) else "(uint64_t)(uint32_t)%s" % self.rd(ops[1], 4)
@@ -955,6 +991,8 @@ class FuncGen:
               % (src, D, n, fi, fo, sat, fi, fo, n, sat, D)); return True
         if m == "pmaddwd" and src:
             e("{ MM64 s_ = {.q = {%s}}, d_ = {.q = {%s}}, r_; for (int k = 0; k < 2; k++) r_.i[k] = (int32_t)((uint32_t)(d_.h[2*k] * s_.h[2*k]) + (uint32_t)(d_.h[2*k+1] * s_.h[2*k+1])); %s = r_.q[0]; }" % (src, D, D)); return True
+        if m == "pmuludq" and src:   # low dwords multiplied into a quadword (OpenSSL's Montgomery multiplication)
+            e("%s = (uint64_t)(uint32_t)%s * (uint32_t)(%s);" % (D, D, src)); return True
         if m == "pshufw" and imm is not None:
             e("{ MM64 s_ = {.q = {%s}}, r_; for (int k = 0; k < 4; k++) r_.w[k] = s_.w[(%d >> (2 * k)) & 3]; %s = r_.q[0]; }" % (src, imm, D)); return True
         raise Unsupported("mmx " + m)
@@ -1178,9 +1216,12 @@ class FuncGen:
 
 
 # ---------------- whole-program translation ----------------
+VIA_IAT = set()   # lower-case DLL names recompiled as modules: calls into them go through the IAT slot
+
+
 class Translator:
-    def __init__(self, path):
-        self.pe = PE32(path)
+    def __init__(self, path, base=None):
+        self.pe = PE32(path, base)
         self.md = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_32)
         self.md.detail = True
         self.unsupported = collections.Counter()
@@ -1206,24 +1247,36 @@ class Translator:
                 try: blob = pe.read(a - k, k)
                 except (KeyError, StopIteration): continue
                 ins = next(lite.disasm_lite(blob, a - k, 1), None)
-                if ins and ins[1] == k and (ins[2].startswith("ret") or ins[2] == "jmp" or ins[2] == "int3"): return True
+                if ins and ins[1] == k and (ins[2].startswith("ret") or ins[2] == "jmp" or ins[2] == "int3"):
+                    if k == 3 and ins[2].startswith("ret") and not ret_imm(a): continue
+                    return True
             return False
+        def ret_imm(a):
+            """the 3 bytes before a are a believable ret imm16: C2 + a small multiple of 4 (stdcall argument bytes).
+            A lone 0xC2 there is usually a ModRM byte (83 C2 28 4B = add edx, 0x28; dec ebx is not "ret 0x4b28")."""
+            if byte_at(a - 3) != 0xC2: return False
+            n = byte_at(a - 2) | byte_at(a - 1) << 8
+            return n % 4 == 0 and n <= 0x100
         def boundary(a, weak_ok=True):
             if not pe.is_code(a): return False
             if a in codes: return True
             p = byte_at(a - 1)
             if a % 16 == 0 and p in (0xCC, 0xC3, 0x90) or (p == 0xCC and byte_at(a - 2) == 0xCC): return True
-            if a % 16 == 0 and byte_at(a - 3) == 0xC2: return True   # aligned, right after ret imm16 (no padding needed)
+            if a % 16 == 0 and ret_imm(a): return True   # aligned, right after ret imm16 (no padding needed)
             if a % 16 == 0 and pe.is_code(a - 4):   # aligned, right after the previous function's inline switch table
-                try:
-                    if pe.is_code(pe.u32(a - 4)): return True
+                try:   # weak: the 4 bytes can as well be an instruction's immediate (cmp [x], offset function)
+                    if pe.is_code(pe.u32(a - 4)):
+                        if weak_ok: weak.add(a)
+                        return True
                 except (KeyError, StopIteration): pass
             # packed CRT code (no padding): right after a ret / ret imm16 / jmp rel32. Weaker evidence: such a start
             # gets a function but never ends another function's body (it might be mid-instruction there)
-            if weak_ok and (p == 0xC3 or byte_at(a - 3) == 0xC2 or byte_at(a - 5) == 0xE9 or ends_flow(a)):
+            # (also a single int3: MSVC pads one 0xCC after a call that never returns, e.g. before a CRT initializer)
+            if weak_ok and (p == 0xC3 or p == 0xCC or ret_imm(a) or byte_at(a - 5) == 0xE9 or ends_flow(a)):
                 weak.add(a); return True
             return False
         starts = {pe.entry}
+        starts |= {va for _, va in pe.exports.values() if pe.is_code(va)}   # a DLL's exported functions
         # code pointers in data
         aligned = []   # 16-byte aligned code pointers that failed the boundary test: (table index, value)
         words = []
@@ -1236,9 +1289,68 @@ class Translator:
                 if pe.text_lo <= v < pe.text_hi and boundary(v): starts.add(v)
                 elif pe.text_lo <= v < pe.text_hi and v % 16 == 0 and pe.is_code(v): aligned.append((len(words) - 1, v))
         # an aligned code pointer next to known function pointers in the same table is a vtable entry too, even when
-        # no padding precedes the function (it can follow the previous function's inline switch table)
+        # no padding precedes the function (it can follow the previous function's inline switch table). A weak start:
+        # numeric tables hold such values by coincidence (Blacklight's 0x17acd2c: 0xfe2aa0 sits between a dec and its
+        # jne), and a strong start there would cut the real function in two and lose its flags at the cut.
         for i, v in aligned:
-            if (i > 0 and words[i - 1] in starts) or (i + 1 < len(words) and words[i + 1] in starts): starts.add(v)
+            if (i > 0 and words[i - 1] in starts) or (i + 1 < len(words) and words[i + 1] in starts): starts.add(v); weak.add(v)
+        # C++ exception handling (MSVC FuncInfo): each function with try blocks or destructors has a handler stub
+        # "... mov eax, offset FuncInfo; jmp __CxxFrameHandler" in .text. The unwind funclets and catch handlers it
+        # lists are functions the runtime calls (crt.c _CxxThrowException); a catch handler returns the address
+        # where the function continues ("mov eax, imm32; ret"), which must be enterable too. All weak starts.
+        # eh_stubs: the stubs whose function has catch blocks (FuncGen wraps those functions, see gen()).
+        self.eh_stubs = set()
+        def u32s(a):
+            try: return pe.u32(a)
+            except (KeyError, StopIteration): return None
+        def eh_start(v):
+            if v and pe.is_code(v) and v not in starts: starts.add(v); weak.add(v)
+        n_fi = 0
+        for cva, blob in codes.items():
+            o = blob.find(b"\xB8")
+            while o >= 0:
+                if o + 10 <= len(blob) and blob[o + 5] == 0xE9:
+                    fi = struct.unpack_from("<I", blob, o + 1)[0]
+                    magic = u32s(fi)
+                    if magic is not None and 0x19930520 <= magic <= 0x19930522 and not pe.is_code(fi):
+                        nstate, umap, ntry, tmap = u32s(fi + 4), u32s(fi + 8), u32s(fi + 12), u32s(fi + 16)
+                        if nstate is not None and nstate < 4096 and ntry is not None and ntry < 512:
+                            n_fi += 1
+                            for k in range(nstate if umap else 0): eh_start(u32s(umap + 8 * k + 4))
+                            for k in range(ntry if tmap else 0):
+                                ncatch, harr = u32s(tmap + 20 * k + 12), u32s(tmap + 20 * k + 16)
+                                for j in range(ncatch if harr and ncatch and ncatch < 64 else 0):
+                                    h = u32s(harr + 16 * j + 12)
+                                    if not h or not pe.is_code(h): continue
+                                    eh_start(h)
+                                    try: body = pe.read(h, min(2048, pe.code_end(h) - h))
+                                    except (KeyError, StopIteration): body = b""
+                                    q = body.find(b"\xB8")
+                                    while q >= 0 and q + 6 <= len(body):
+                                        if body[q + 5] == 0xC3: eh_start(struct.unpack_from("<I", body, q + 1)[0])
+                                        q = body.find(b"\xB8", q + 1)
+                            if ntry:   # the stub starts up to 32 bytes before the mov (cookie checks)
+                                for back in range(0, 33): self.eh_stubs.add(cva + o - back)
+                o = blob.find(b"\xB8", o + 1)
+        print("C++ EH: %d FuncInfo tables" % n_fi)
+        # a run of consecutive code pointers that holds a known function is a table of functions (vtable, CRT
+        # initializer table): the rest of the run are functions too, even unaligned ones packed after a previous
+        # function's switch table. Weak starts: a wrong guess never ends another function's body. Applied again
+        # after each closure pass, since the closure finds more of the run's members.
+        def table_runs():
+            added = []
+            k = 0
+            while k < len(words):
+                if not (pe.text_lo <= words[k] < pe.text_hi): k += 1; continue
+                j = k
+                while j < len(words) and pe.text_lo <= words[j] < pe.text_hi: j += 1
+                run = words[k:j]
+                if j - k >= 2 and any(v in starts and v not in weak for v in run):
+                    for v in run:
+                        if v not in starts and pe.is_code(v): starts.add(v); weak.add(v); added.append(v)
+                k = j
+            return added
+        table_runs()
         n_data = len(starts)
         # closure over direct calls / tail jumps / immediates, following each function's flow
         IMM = re.compile(r"0x([0-9a-f]{6,8})\b")
@@ -1246,62 +1358,69 @@ class Translator:
         work = list(starts)
         iat_names = pe.iat
         noret_slots = {a for a, n in iat_names.items() if n.split("!")[-1] in NORETURN_IMPORTS}
-        while work:
-            s0 = work.pop()
-            if s0 in scanned or not pe.is_code(s0): continue
-            scanned.add(s0)
-            seen = set(); stack = [s0]
-            while stack:
-                a = stack.pop()
-                while a not in seen and pe.is_code(a) and (a == s0 or a not in starts or a in weak):
-                    seen.add(a)
-                    end = pe.code_end(a)
-                    blob = pe.read(a, min(16, end - a))
-                    ins = next(lite.disasm_lite(blob, a, 1), None)
-                    if ins is None: break
-                    ia, sz, mn, opst = ins
-                    nxt = ia + sz
-                    t = None
-                    if opst.startswith("0x") and (mn == "call" or mn[0] == "j" or mn.startswith("loop")):
-                        t = int(opst, 16)
-                    if mn == "call":
-                        if t is not None and pe.is_code(t) and t != nxt:
-                            weak.discard(t)   # a call target is a real start
-                            if t not in starts: starts.add(t); work.append(t)
-                        if "dword ptr [0x" in opst:
-                            slot = int(opst.split("[")[1].rstrip("]"), 16)
-                            if slot in noret_slots: break
-                    elif mn[0] == "j" or mn.startswith("loop"):
-                        if t is not None and pe.is_code(t) and (t == s0 or t not in starts or t in weak): stack.append(t)
-                        if mn == "jmp" and opst.startswith("dword ptr [") and "*4" in opst:
-                            m_ = re.search(r"\*\s*4\s*\+\s*0x([0-9a-f]+)\]", opst)
-                            if m_:   # jump table: follow entries while they look like code near the jump
-                                ta = int(m_.group(1), 16)
-                                for k in range(1024):
-                                    try: v = pe.u32(ta + 4 * k)
-                                    except (KeyError, StopIteration): break
-                                    if not pe.is_code(v) or abs(v - ia) > 0x40000: break
-                                    stack.append(v)
-                    else:
-                        for m_ in IMM.finditer(opst):
-                            v = int(m_.group(1), 16)
-                            if mn not in ("push", "mov", "lea") or not pe.text_lo <= v < pe.text_hi or v in starts: continue
-                            # a plain immediate (not inside a memory operand) that is 16-byte aligned code: a function
-                            # pointer being stored (vtable set up in a constructor), even when no padding precedes it
-                            # (it can follow the previous function's inline switch table)
-                            plain = "[" not in opst[:m_.start()] or "]" in opst[:m_.start()]
-                            if boundary(v) or (plain and v % 16 == 0 and pe.is_code(v)):
-                                starts.add(v); work.append(v)
-                    if mn in ("ret", "retf", "jmp", "int3", "ud2", "hlt") or (mn == "int" and opst == "0x29"):
-                        break
-                    a = nxt
+        while True:
+            while work:
+                s0 = work.pop()
+                if s0 in scanned or not pe.is_code(s0): continue
+                scanned.add(s0)
+                seen = set(); stack = [s0]
+                while stack:
+                    a = stack.pop()
+                    while a not in seen and pe.is_code(a) and (a == s0 or a not in starts or a in weak):
+                        seen.add(a)
+                        end = pe.code_end(a)
+                        blob = pe.read(a, min(16, end - a))
+                        ins = next(lite.disasm_lite(blob, a, 1), None)
+                        if ins is None: break
+                        ia, sz, mn, opst = ins
+                        nxt = ia + sz
+                        t = None
+                        if opst.startswith("0x") and (mn == "call" or mn[0] == "j" or mn.startswith("loop")):
+                            t = int(opst, 16)
+                        if mn == "call":
+                            if t is not None and pe.is_code(t) and t != nxt:
+                                if TRACE_START == t and t in weak: print('trace: 0x%x made a strong start by the call at 0x%x (scanning from 0x%x)' % (t, ia, s0))
+                                weak.discard(t)   # a call target is a real start
+                                if t not in starts: starts.add(t); work.append(t)
+                            if "dword ptr [0x" in opst:
+                                slot = int(opst.split("[")[1].rstrip("]"), 16)
+                                if slot in noret_slots: break
+                        elif mn[0] == "j" or mn.startswith("loop"):
+                            if t is not None and pe.is_code(t) and (t == s0 or t not in starts or t in weak): stack.append(t)
+                            if mn == "jmp" and opst.startswith("dword ptr [") and "*4" in opst:
+                                m_ = re.search(r"\*\s*4\s*\+\s*0x([0-9a-f]+)\]", opst)
+                                if m_:   # jump table: follow entries while they look like code near the jump
+                                    ta = int(m_.group(1), 16)
+                                    for k in range(1024):
+                                        try: v = pe.u32(ta + 4 * k)
+                                        except (KeyError, StopIteration): break
+                                        if not pe.is_code(v) or abs(v - ia) > 0x40000: break
+                                        stack.append(v)
+                        else:
+                            for m_ in IMM.finditer(opst):
+                                v = int(m_.group(1), 16)
+                                if mn not in ("push", "mov", "lea") or not pe.text_lo <= v < pe.text_hi or v in starts: continue
+                                # a plain immediate (not inside a memory operand) that is 16-byte aligned code: a function
+                                # pointer being stored (vtable set up in a constructor), even when no padding precedes it
+                                # (it can follow the previous function's inline switch table)
+                                plain = "[" not in opst[:m_.start()] or "]" in opst[:m_.start()]
+                                if boundary(v) or (plain and v % 16 == 0 and pe.is_code(v)):
+                                    starts.add(v); work.append(v)
+                        if mn in ("ret", "retf", "jmp", "int3", "ud2", "hlt") or (mn == "int" and opst == "0x29"):
+                            break
+                        a = nxt
+            more = table_runs()
+            if not more: break
+            work.extend(more)
         self.funcs = sorted(starts)
         self.strong = starts - weak
+        if TRACE_START: print('trace: 0x%x is %s' % (TRACE_START, 'not a start' if TRACE_START not in starts else 'weak' if TRACE_START in weak else 'strong'))
         print("weak starts (boundary only by a preceding ret/jmp): %d" % len(weak))
         print("functions: %d (from data pointers %d, entry/calls/immediates %d)" % (len(self.funcs), n_data, len(self.funcs) - n_data))
 
 
 TR = None
+TRACE_START = int(os.environ.get('RECOMP_TRACE_START', '0'), 16)   # debugging: report what makes this address a strong start
 NATIVE, PROBES, PATCHES = {}, {}, {}
 
 
@@ -1357,7 +1476,10 @@ def main():
         for line in open(opt("--native")):
             line = line.split("#")[0].split()
             if line: NATIVE[int(line[0], 16)] = line[1]
-    TR = Translator(path)
+    module = opt("--module")   # a DLL recompiled with the game: its own tables (rt_mod_<name>), no exe globals
+    base = int(opt("--base"), 16) if opt("--base") else None
+    if opt("--via-iat"): VIA_IAT.update(x.strip().lower() for x in opt("--via-iat").split(",") if x.strip())
+    TR = Translator(path, base)
     TR.funcs_list = TR.funcs
     TR.funcs = set(TR.funcs)
     order = TR.funcs_list if not only else only
@@ -1382,6 +1504,21 @@ def main():
                      + "".join("void I_%s(CPU *c);\n" % imp_sym(n) for n in allimp))
     t = []
     t.append('#include "cpu32.h"\n#include "tables32.h"\n#include "funcs.h"\n')
+    if module:
+        mod = cname(module.lower()[:-4] if module.lower().endswith(".dll") else module.lower())
+        for n in allimp:
+            t.append('__attribute__((weak)) void I_%s(CPU *c) { unimpl_import(c, "%s"); }\n' % (imp_sym(n), n))
+        t.append("static const GFunc m_funcs[] = {\n" + "".join("  {0x%xu, F_%x},\n" % (a, a) for a in TR.funcs_list) + "};\n")
+        t.append("static const GImport m_imports[] = {\n" + "".join('  {0x%xu, "%s", I_%s},\n' % (a, n, imp_sym(n)) for a, n in sorted(pe.iat.items())) + "  {0, 0, 0}\n};\n")
+        t.append("static const GSection m_sections[] = {\n" + "".join('  {"%s", 0x%xu, 0x%x, 0x%x, 0x%x, 0x%x},\n' % s for s in pe.sections) + "};\n")
+        t.append("static const GExport m_exports[] = {\n" + "".join('  {%d, %s, 0x%xu},\n' % (o, '"%s"' % n if n else "0", v) for o, (n, v) in sorted(pe.exports.items())) + "  {0, 0, 0}\n};\n")
+        pref = PE32(path).base
+        t.append('const RtModule rt_mod_%s = {"%s", 0x%xu, 0x%xu, 0x%xu, 0x%xu, m_funcs, %d, m_imports, %d, m_sections, %d, m_exports, %d};\n'
+                 % (mod, module, pe.base, pref, pe.size, pe.entry, len(TR.funcs_list), len(pe.iat), len(pe.sections), len(pe.exports)))
+        write_if_changed(os.path.join(outdir, "tables.c"), "".join(t))
+        print("module %s at 0x%x: %d functions, %d exports, %d imports" % (module, pe.base, len(order), len(pe.exports), len(pe.iat)))
+        print("UNSUPPORTED:", dict(unsup.most_common(60)))
+        return
     t.append("const GFunc gfuncs[] = {\n" + "".join("  {0x%xu, F_%x},\n" % (a, a) for a in TR.funcs_list) + "};\n")
     t.append("const int ngfuncs = %d;\n" % len(TR.funcs_list))
     for n in allimp:

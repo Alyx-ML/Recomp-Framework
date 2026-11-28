@@ -8,7 +8,9 @@
 #include <time.h>
 #include <dirent.h>
 #include <fnmatch.h>
+#include <wctype.h>
 #include <strings.h>
+#include <ctype.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
 #include <mach/mach_time.h>
@@ -119,7 +121,20 @@ static void kick_obj(Handle *o) {
 }
 static void kick(void) { kick_obj(NULL); }
 
-SHIM(kernel32_WaitForSingleObject, 2) { uint32_t h = ARG(0); return wait_many(1, &h, 0, ARG(1), 0); }
+// RT_TRACE_SYNC=<lo>-<hi> (hex guest addresses): log event / semaphore / wait calls made from code in that range
+static int sync_traced(uint32_t from) {
+    static int on = -1; static uint32_t lo, hi;
+    if (on < 0) { const char *e = getenv("RT_TRACE_SYNC"); on = e != NULL; if (e) { lo = (uint32_t)strtoul(e, NULL, 16); const char *d = strchr(e, '-'); hi = d ? (uint32_t)strtoul(d + 1, NULL, 16) : 0xFFFFFFFFu; } }
+    return on && from >= lo && from < hi;
+}
+#define SYNC_LOG(...) do { if (sync_traced(rd32(c->esp))) rt_log(__VA_ARGS__); } while (0)
+SHIM(kernel32_WaitForSingleObject, 2) {
+    uint32_t h = ARG(0), from = rd32(c->esp);
+    SYNC_LOG("[sync] t%u wait 0x%x (%d ms) from 0x%x", rt_thread() ? rt_thread()->tid : 0, h, (int)ARG(1), from);
+    uint32_t r = wait_many(1, &h, 0, ARG(1), 0);
+    if (sync_traced(from)) rt_log("[sync] t%u wait 0x%x -> %u", rt_thread() ? rt_thread()->tid : 0, h, r);
+    return r;
+}
 SHIM(kernel32_WaitForMultipleObjects, 4) {
     uint32_t n = ARG(0), hs[64];
     if (n > 64) n = 64;
@@ -132,18 +147,20 @@ SHIM(kernel32_CreateEventA, 4) {
     if (ex) { LAST_ERROR = ERROR_ALREADY_EXISTS; return HVAL(ex - handles); }
     uint32_t h = hnew(H_EVENT); Handle *o = hget(h);
     o->manual = ARG(1) != 0; o->signaled = ARG(2) != 0;
+    SYNC_LOG("[sync] CreateEvent -> 0x%x (manual %d, initial %d) from 0x%x", h, o->manual, o->signaled, rd32(c->esp));
     if (name) snprintf(o->name, sizeof o->name, "%s", name);
     LAST_ERROR = 0;
     return h;
 }
-SHIM(kernel32_SetEvent, 1) { pthread_mutex_lock(&h_mu); Handle *o = hget(ARG(0)); if (o) { o->signaled = 1; kick_obj(o); } pthread_mutex_unlock(&h_mu); return o != NULL; }
-SHIM(kernel32_ResetEvent, 1) { pthread_mutex_lock(&h_mu); Handle *o = hget(ARG(0)); if (o) o->signaled = 0; pthread_mutex_unlock(&h_mu); return o != NULL; }
+SHIM(kernel32_SetEvent, 1) { SYNC_LOG("[sync] t%u SetEvent 0x%x from 0x%x", rt_thread() ? rt_thread()->tid : 0, ARG(0), rd32(c->esp)); pthread_mutex_lock(&h_mu); Handle *o = hget(ARG(0)); if (o) { o->signaled = 1; kick_obj(o); } pthread_mutex_unlock(&h_mu); return o != NULL; }
+SHIM(kernel32_ResetEvent, 1) { SYNC_LOG("[sync] t%u ResetEvent 0x%x from 0x%x", rt_thread() ? rt_thread()->tid : 0, ARG(0), rd32(c->esp)); pthread_mutex_lock(&h_mu); Handle *o = hget(ARG(0)); if (o) o->signaled = 0; pthread_mutex_unlock(&h_mu); return o != NULL; }
 SHIM(kernel32_CreateSemaphoreA, 4) {
     uint32_t h = hnew(H_SEM); Handle *o = hget(h);
     o->count = (int)ARG(1); o->max = (int)ARG(2);
+    SYNC_LOG("[sync] CreateSemaphore -> 0x%x (count %d, max %d) from 0x%x", h, o->count, o->max, rd32(c->esp));
     return h;
 }
-SHIM(kernel32_ReleaseSemaphore, 3) {
+SHIM(kernel32_ReleaseSemaphore, 3) { SYNC_LOG("[sync] t%u ReleaseSemaphore 0x%x +%d from 0x%x", rt_thread() ? rt_thread()->tid : 0, ARG(0), (int)ARG(1), rd32(c->esp));
     pthread_mutex_lock(&h_mu);
     Handle *o = hget(ARG(0)); int ok = 0;
     if (o && o->type == H_SEM) {
@@ -244,18 +261,31 @@ SHIM(kernel32_InitializeSListHead, 1) { wr64(ARG(0), 0); return 0; }
 RtThread *rt_thread_new(uint32_t stack_size);
 void rt_thread_attach(RtThread *t);
 typedef struct { RtThread *t; uint32_t start, param, h; int suspended; pthread_mutex_t mu; pthread_cond_t cv; } ThreadStart;
+static __thread uint32_t cur_thread_handle;   // this guest thread's own handle (CreateThread's result)
+// the thread is done: its handle becomes signaled with the exit code (Windows does this however the thread ends)
+static void thread_finished(uint32_t h, uint32_t code) {
+    void rt_user32_thread_exit(void); rt_user32_thread_exit();   // as on Windows, a thread's windows end with it
+    pthread_mutex_lock(&h_mu);
+    Handle *o = h ? hget(h) : NULL;
+    if (o && o->type == H_THREAD) { o->done = 1; o->exit_code = code; }
+    kick_obj(o);
+    pthread_mutex_unlock(&h_mu);
+}
+void rt_thread_exit_now(uint32_t code) {   // ExitThread / _endthreadex: finish the handle, then end the host thread
+    rt_log("[k32] thread 0x%x exits (%u)", cur_thread_handle, code);
+    thread_finished(cur_thread_handle, code);
+    pthread_exit(NULL);
+}
 static void *thread_main(void *p) {
     ThreadStart *s = p;
+    cur_thread_handle = s->h;
     rt_thread_attach(s->t);
     pthread_mutex_lock(&s->mu);
     while (s->suspended) pthread_cond_wait(&s->cv, &s->mu);
     pthread_mutex_unlock(&s->mu);
     uint32_t r = guest_call(s->t->cpu, s->start, 1, &s->param);
-    pthread_mutex_lock(&h_mu);
-    Handle *o = hget(s->h);
-    if (o) { o->done = 1; o->exit_code = r; }
-    kick_obj(o);
-    pthread_mutex_unlock(&h_mu);
+    if (getenv("RT_TRACE_THREADS")) rt_log("[k32] thread 0x%x returned (%u)", s->h, r);
+    thread_finished(s->h, r);
     return NULL;
 }
 static ThreadStart *thread_starts[NHANDLES];
@@ -296,7 +326,14 @@ SHIM(kernel32_GetCurrentProcessId, 0) { return 0x10; }
 SHIM(kernel32_GetCurrentProcess, 0) { return 0xFFFFFFFFu; }
 SHIM(kernel32_Sleep, 1) {
     uint32_t ms = ARG(0);
-    if (!ms) sched_yield(); else usleep(ms * 1000u);
+    if (!ms) sched_yield();
+    else {
+        static int dbg = -1; if (dbg < 0) dbg = getenv("RT_TRACE_SLEEP") != NULL;   // overslept Sleep() calls
+        struct timespec a, b; if (dbg) clock_gettime(CLOCK_MONOTONIC, &a);
+        usleep(ms * 1000u);
+        if (dbg) { clock_gettime(CLOCK_MONOTONIC, &b); double got = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
+                   static int n; if (got > ms * 2 + 2 && n++ < 200) rt_log("[k32] Sleep(%u) took %.1f ms", ms, got); }
+    }
     return 0;
 }
 
@@ -435,19 +472,26 @@ SHIM(kernel32_GetFileSize, 2) {
 static uint32_t attrs_of(struct stat *st) { return S_ISDIR(st->st_mode) ? 0x10 : 0x80; }   // DIRECTORY / NORMAL
 SHIM(kernel32_GetFileAttributesA, 1) {
     char p[1024]; struct stat st;
-    if (stat(rt_host_path(STR(0), p, sizeof p), &st)) { LAST_ERROR = file_error(); return 0xFFFFFFFFu; }
+    if (trace_files < 0) trace_files = getenv("RT_TRACE_FILES") != NULL;
+    if (stat(rt_host_path(STR(0), p, sizeof p), &st)) {
+        if (trace_files) rt_log("[file] GetFileAttributes %s (\"%s\") -> %s", p, STR(0), strerror(errno));
+        LAST_ERROR = file_error(); return 0xFFFFFFFFu;
+    }
+    if (trace_files) rt_log("[file] GetFileAttributes %s -> 0x%x", p, attrs_of(&st));
     return attrs_of(&st);
 }
-SHIM(kernel32_DeleteFileA, 1) { char p[1024]; if (unlink(rt_host_path(STR(0), p, sizeof p))) { LAST_ERROR = file_error(); return 0; } return 1; }
+int rt_may_modify(const char *host, const char *what);   // imports.c
+SHIM(kernel32_DeleteFileA, 1) { char p[1024]; rt_host_path(STR(0), p, sizeof p); if (!rt_may_modify(p, "delete")) { LAST_ERROR = 5; return 0; } if (unlink(p)) { LAST_ERROR = file_error(); return 0; } return 1; }
 SHIM(kernel32_CreateDirectoryA, 2) {
     char p[1024];
     if (mkdir(rt_host_path(STR(0), p, sizeof p), 0755)) { LAST_ERROR = errno == EEXIST ? ERROR_ALREADY_EXISTS : file_error(); return 0; }
     return 1;
 }
-SHIM(kernel32_RemoveDirectoryA, 1) { char p[1024]; if (rmdir(rt_host_path(STR(0), p, sizeof p))) { LAST_ERROR = file_error(); return 0; } return 1; }
+SHIM(kernel32_RemoveDirectoryA, 1) { char p[1024]; rt_host_path(STR(0), p, sizeof p); if (!rt_may_modify(p, "remove directory")) { LAST_ERROR = 5; return 0; } if (rmdir(p)) { LAST_ERROR = file_error(); return 0; } return 1; }
 SHIM(kernel32_MoveFileA, 2) {
-    char a[1024], b[1024];
-    if (rename(rt_host_path(STR(0), a, sizeof a), rt_host_path(STR(1), b, sizeof b))) { LAST_ERROR = file_error(); return 0; }
+    char a[1024], b[1024]; rt_host_path(STR(0), a, sizeof a); rt_host_path(STR(1), b, sizeof b);
+    if (!rt_may_modify(a, "move from") || !rt_may_modify(b, "move to")) { LAST_ERROR = 5; return 0; }
+    if (rename(a, b)) { LAST_ERROR = file_error(); return 0; }
     return 1;
 }
 SHIM(kernel32_CopyFileA, 3) {
@@ -637,15 +681,18 @@ SHIM(kernel32_FileTimeToSystemTime, 2) {
 static uint32_t cmdline_a;
 extern char rt_cmdline[1024];
 SHIM(kernel32_GetCommandLineA, 0) { if (!cmdline_a) cmdline_a = gstrdup(rt_cmdline); return cmdline_a; }
+static int dll_known(const char *n); static uint32_t dll_load(const char *n);   // below (batch 2)
 SHIM(kernel32_GetModuleHandleA, 1) {
     const char *n = STR(0);
     if (!n || !strcasecmp(n, rt_game.exe)) return gimage_base;
+    if (dll_known(n)) return dll_load(n);   // system DLLs are always "loaded"
     LAST_ERROR = 126; return 0;
 }
 SHIM(kernel32_GetModuleHandleW, 1) {
     char n[260]; if (!ARG(0)) return gimage_base;
     w_to_utf8(WSTR(0), n, sizeof n);
     if (!strcasecmp(n, rt_game.exe)) return gimage_base;
+    if (dll_known(n)) return dll_load(n);
     LAST_ERROR = 126; return 0;
 }
 SHIM(kernel32_K32GetModuleFileNameExA, 4) {
@@ -703,3 +750,511 @@ SHIM(kernel32_MultiByteToWideChar, 6) {
     free(tmp);
     return (uint32_t)k;
 }
+
+// ---------------- added for MSVC 2012 (v110) games: Blacklight: Retribution ----------------
+SHIM(kernel32_EncodePointer, 1) { return ARG(0); }   // no pointer obfuscation: decode is the identity too
+SHIM(kernel32_DecodePointer, 1) { return ARG(0); }
+SHIM(kernel32_IsDebuggerPresent, 0) { return 0; }
+SHIM(kernel32_SetLastError, 1) { LAST_ERROR = ARG(0); return 0; }
+SHIM(kernel32_GetTickCount, 0) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)(ts.tv_sec * 1000ull + ts.tv_nsec / 1000000);
+}
+SHIM(kernel32_GetCurrentThread, 0) { return 0xFFFFFFFEu; }   // pseudo handle, as on Windows
+SHIM(kernel32_SetErrorMode, 1) { return 0; }
+SHIM(kernel32_SetCriticalSectionSpinCount, 2) { return 0; }
+SHIM(kernel32_SetThreadAffinityMask, 2) { return 1; }
+SHIM(kernel32_GetStdHandle, 1) { return 0xFFFFFFFFu; }   // no console: INVALID_HANDLE_VALUE
+SHIM(kernel32_GetFileType, 1) { return 0; }              // FILE_TYPE_UNKNOWN
+
+// interlocked operations on guest memory (guest threads are host threads, so these must be real atomics)
+#define GATOM(a) ((uint32_t *)G2H(a))
+SHIM(kernel32_InterlockedIncrement, 1) { return __atomic_add_fetch(GATOM(ARG(0)), 1, __ATOMIC_SEQ_CST); }
+SHIM(kernel32_InterlockedDecrement, 1) { return __atomic_sub_fetch(GATOM(ARG(0)), 1, __ATOMIC_SEQ_CST); }
+SHIM(kernel32_InterlockedExchange, 2) { return __atomic_exchange_n(GATOM(ARG(0)), (uint32_t)ARG(1), __ATOMIC_SEQ_CST); }
+SHIM(kernel32_InterlockedExchangeAdd, 2) { return __atomic_fetch_add(GATOM(ARG(0)), (uint32_t)ARG(1), __ATOMIC_SEQ_CST); }
+SHIM(kernel32_InterlockedCompareExchange, 3) {   // (dest, exchange, comparand) -> the initial value
+    uint32_t expected = (uint32_t)ARG(2);
+    __atomic_compare_exchange_n(GATOM(ARG(0)), &expected, (uint32_t)ARG(1), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
+
+// thread-local storage: every guest thread runs on its own host thread
+#define TLS_SLOTS 1088
+static uint8_t tls_used[TLS_SLOTS];
+static pthread_mutex_t tls_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread uint32_t tls_val[TLS_SLOTS];
+static uint32_t tls_gen[TLS_SLOTS];   // see TlsGetValue
+SHIM(kernel32_TlsAlloc, 0) {
+    pthread_mutex_lock(&tls_mu);
+    for (uint32_t i = 0; i < TLS_SLOTS; i++) if (!tls_used[i]) { tls_used[i] = 1; __atomic_add_fetch(&tls_gen[i], 1, __ATOMIC_RELEASE); pthread_mutex_unlock(&tls_mu); return i; }
+    pthread_mutex_unlock(&tls_mu);
+    return 0xFFFFFFFFu;   // TLS_OUT_OF_INDEXES
+}
+SHIM(kernel32_TlsFree, 1) { uint32_t i = ARG(0); if (i >= TLS_SLOTS) return 0; tls_used[i] = 0; return 1; }
+// Windows clears a slot in every thread when it is freed (a reallocated index reads NULL everywhere): each slot has a
+// generation, bumped by TlsAlloc; a thread's value counts only if it was stored under the slot's current generation
+static __thread uint32_t tls_val_gen[TLS_SLOTS];
+SHIM(kernel32_TlsGetValue, 1) {
+    uint32_t i = ARG(0); if (i >= TLS_SLOTS) { LAST_ERROR = 87; return 0; }
+    LAST_ERROR = 0;
+    static int nogen = -1; if (nogen < 0) nogen = getenv("RT_TLS_NOGEN") != NULL;   // debugging: old behaviour
+    if (nogen) return tls_val[i];
+    return tls_val_gen[i] == __atomic_load_n(&tls_gen[i], __ATOMIC_ACQUIRE) ? tls_val[i] : 0;
+}
+SHIM(kernel32_TlsSetValue, 2) {
+    uint32_t i = ARG(0); if (i >= TLS_SLOTS) { LAST_ERROR = 87; return 0; }
+    tls_val[i] = ARG(1); tls_val_gen[i] = __atomic_load_n(&tls_gen[i], __ATOMIC_ACQUIRE);
+    return 1;
+}
+
+SHIM(kernel32_lstrlenA, 1) { const char *s = STR(0); return s ? (uint32_t)strlen(s) : 0; }
+SHIM(kernel32_lstrlenW, 1) { return (uint32_t)w_len(WSTR(0)); }
+SHIM(kernel32_GetCommandLineW, 0) {
+    static uint32_t w;
+    if (!w) { size_t n = strlen(rt_cmdline) + 1; w = gcalloc((uint32_t)n, 2); utf8_to_w(rt_cmdline, G2H(w), n); }
+    return w;
+}
+SHIM(kernel32_WideCharToMultiByte, 8) {   // (cp, flags, wsrc, wlen, dst, dlen, defchar, useddef): UTF-8, else Latin-1
+    const uint16_t *s = WSTR(2); if (!s) return 0;
+    int32_t sl = (int32_t)ARG(3), dl = (int32_t)ARG(5);
+    size_t n = sl < 0 ? w_len(s) + 1 : (size_t)sl;
+    char *tmp = malloc(n * 4 + 8); size_t k = 0;
+    if (ARG(0) == 65001) {
+        uint16_t *z = malloc((n + 1) * 2); memcpy(z, s, n * 2); z[n] = 0;
+        w_to_utf8(z, tmp, n * 4 + 8); k = strlen(tmp); if (sl < 0 || (n && !s[n - 1])) k++;
+        free(z);
+    } else for (size_t i = 0; i < n; i++) tmp[k++] = s[i] < 256 ? (char)s[i] : '?';
+    if (ARG(7)) wr32(ARG(7), 0);
+    if (!dl) { free(tmp); return (uint32_t)k; }
+    if ((size_t)dl < k) { free(tmp); LAST_ERROR = 122; return 0; }
+    memcpy(G2H(ARG(4)), tmp, k); free(tmp);
+    return (uint32_t)k;
+}
+SHIM(kernel32_GetVersionExW, 1) {   // OSVERSIONINFO(EX)W: report Windows 7 SP1 (6.1.7601)
+    uint32_t p = ARG(0); if (!p) return 0;
+    wr32(p + 4, 6); wr32(p + 8, 1); wr32(p + 12, 7601); wr32(p + 16, 2);
+    memset(G2H(p + 20), 0, 256); utf8_to_w("Service Pack 1", G2H(p + 20), 128);
+    if (rd32(p) >= 284) { wr16(p + 276, 1); wr16(p + 278, 0); wr16(p + 280, 0x0100); wr8(p + 282, 1); }   // SP 1.0, workstation
+    return 1;
+}
+SHIM(kernel32_OutputDebugStringW, 1) { char b[1024]; w_to_utf8(WSTR(0), b, sizeof b); rt_log("[dbg] %s", b); return 0; }
+SHIM(kernel32_GlobalMemoryStatusEx, 1) {   // MEMORYSTATUSEX, sized for a 32-bit large-address-aware process
+    uint32_t p = ARG(0); if (!p) return 0;
+    wr32(p + 4, 30);
+    wr64(p + 8, 16ull << 30); wr64(p + 16, 12ull << 30);      // physical
+    wr64(p + 24, 32ull << 30); wr64(p + 32, 24ull << 30);     // page file
+    wr64(p + 40, 4ull << 30); wr64(p + 48, 3ull << 30);       // virtual address space
+    wr64(p + 56, 0);
+    return 1;
+}
+static void systemtime(uint32_t p, int local) {   // SYSTEMTIME: 8 WORDs
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm t; time_t s = ts.tv_sec; if (local) localtime_r(&s, &t); else gmtime_r(&s, &t);
+    wr16(p, (uint16_t)(t.tm_year + 1900)); wr16(p + 2, (uint16_t)(t.tm_mon + 1)); wr16(p + 4, (uint16_t)t.tm_wday);
+    wr16(p + 6, (uint16_t)t.tm_mday); wr16(p + 8, (uint16_t)t.tm_hour); wr16(p + 10, (uint16_t)t.tm_min);
+    wr16(p + 12, (uint16_t)t.tm_sec); wr16(p + 14, (uint16_t)(ts.tv_nsec / 1000000));
+}
+SHIM(kernel32_GetLocalTime, 1) { if (ARG(0)) systemtime(ARG(0), 1); return 0; }
+SHIM(kernel32_GetSystemTime, 1) { if (ARG(0)) systemtime(ARG(0), 0); return 0; }
+SHIM(kernel32_GetTimeZoneInformation, 1) { if (ARG(0)) memset(G2H(ARG(0)), 0, 172); return 0; }   // TIME_ZONE_ID_UNKNOWN, UTC
+
+// ---------------- batch 2 (Blacklight: Retribution): modules, wide-string files/paths, misc ----------------
+// DLLs: a DLL is "loadable" when the runtime implements some of its exports (GetProcAddress resolves through the
+// same shim tables); anything else (d3d11, dxgi, nvapi, atiadlxx, PhysXLoader...) fails like a missing DLL, so the
+// game takes its fallback path. RT_DLL_TRACE=1 logs every request.
+static char dll_names[64][64]; static int ndlls;
+const RtModule *rt_module_find(const char *name); const RtModule *rt_module_at(uint32_t base);   // rt32.c
+uint32_t rt_module_export(const RtModule *m, const char *name, uint32_t ord);
+static int dll_known(const char *n) {
+    if (rt_module_find(n)) return 1;
+    static const char *ok[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "ole32", "oleaut32", "winmm",
+        "ws2_32", "wsock32", "dinput8", "xinput1_3", "xinput1_4", "xinput9_1_0", "d3d9", "d3dx9_43", "steam_api",
+        "imm32", "iphlpapi", "psapi", "dbghelp", "msvcr110", "msvcp110", "x3daudio1_7", "xapofx1_5", "wininet",
+        "dxgi", "d3d11", "opengl32", "physxloader", 0};   // the last four: delay-loaded, functions that fail politely (misc.c)
+    char b[64]; snprintf(b, sizeof b, "%s", n);
+    char *s = strrchr(b, '\\'); if (s) memmove(b, s + 1, strlen(s + 1) + 1);
+    size_t l = strlen(b); if (l > 4 && !strcasecmp(b + l - 4, ".dll")) b[l - 4] = 0;
+    for (int i = 0; ok[i]; i++) if (!strcasecmp(b, ok[i])) return 1;
+    return 0;
+}
+static uint32_t dll_load(const char *n) {
+    static int trace = -1; if (trace < 0) trace = getenv("RT_DLL_TRACE") != NULL;
+    if (!n) { LAST_ERROR = 87; return 0; }
+    { const RtModule *m = rt_module_find(n); if (m) { if (trace) rt_log("[dll] LoadLibrary %s -> module at 0x%x", n, m->base); return m->base; } }
+    if (!dll_known(n)) { if (trace) rt_log("[dll] LoadLibrary %s -> not available", n); LAST_ERROR = 126; return 0; }
+    for (int i = 0; i < ndlls; i++) if (!strcasecmp(dll_names[i], n)) return 0x7FF00000u + 0x10000u * (uint32_t)i;
+    if (ndlls >= 64) { LAST_ERROR = 8; return 0; }
+    snprintf(dll_names[ndlls], 64, "%s", n);
+    if (trace) rt_log("[dll] LoadLibrary %s -> handle %d", n, ndlls);
+    return 0x7FF00000u + 0x10000u * (uint32_t)ndlls++;
+}
+SHIM(kernel32_LoadLibraryA, 1) { return dll_load(STR(0)); }
+SHIM(kernel32_LoadLibraryExA, 3) { return dll_load(STR(0)); }
+SHIM(kernel32_LoadLibraryW, 1) { char n[260]; if (!ARG(0)) return 0; w_to_utf8(WSTR(0), n, sizeof n); return dll_load(n); }
+SHIM(kernel32_FreeLibrary, 1) { return 1; }
+SHIM(kernel32_GetProcAddress, 2) {
+    uint32_t h = ARG(0), name = ARG(1);
+    const char *dll = NULL;
+    if (h >= 0x7FF00000u && (h - 0x7FF00000u) / 0x10000u < (uint32_t)ndlls) dll = dll_names[(h - 0x7FF00000u) / 0x10000u];
+    { const RtModule *m = rt_module_at(h);
+      if (m) {   // a recompiled DLL: its export (by name or ordinal)
+          uint32_t va = name < 0x10000u ? rt_module_export(m, NULL, name) : rt_module_export(m, (const char *)G2H(name), 0);
+          if (!va) LAST_ERROR = 127;
+          return va;
+      } }
+    if (name < 0x10000u) { LAST_ERROR = 127; return 0; }   // by ordinal: not supported
+    const char *n = G2H(name);
+    gfn f = rt_import_by_name(dll, n);
+    if (!f) { static int trace = -1; if (trace < 0) trace = getenv("RT_DLL_TRACE") != NULL;
+              if (trace) rt_log("[dll] GetProcAddress %s!%s -> not found", dll ? dll : "?", n);
+              LAST_ERROR = 127; return 0; }
+    return rt_host_fn(f, n);
+}
+SHIM(kernel32_GetModuleFileNameW, 3) {   // (module, buf, size): the exe (or a recompiled DLL) in the Windows install folder
+    const RtModule *m = ARG(0) ? rt_module_at(ARG(0)) : NULL;
+    char p[512]; snprintf(p, sizeof p, "%s\\%s", rt_game.win_dir, m ? m->name : rt_game.exe);
+    uint16_t w[512]; utf8_to_w(p, w, 512);
+    uint32_t n = ARG(2), len = (uint32_t)w_len(w); if (!n) return 0;
+    if (len >= n) { len = n - 1; LAST_ERROR = 122; }
+    memcpy(G2H(ARG(1)), w, len * 2); wr16(ARG(1) + 2 * len, 0);
+    return len;
+}
+
+// run another shim with its own argument frame below ours (the caller's return address and arguments stay intact)
+static uint32_t call_a(CPU *c, void (*fn)(CPU *), int n, const uint32_t *args) {
+    uint32_t sp = c->esp; c->esp = sp - 4u * (uint32_t)(n + 1);
+    wr32(c->esp, rd32(sp));
+    for (int i = 0; i < n; i++) wr32(c->esp + 4 + 4u * (uint32_t)i, args[i]);
+    fn(c); c->esp = sp; return c->eax;
+}
+// W -> A forwarding: convert the listed string arguments into guest scratch, patch them into the stack slots and
+// run the A shim (which pops the same arguments), then free the copies
+static void fwd_w(CPU *c, void (*a_fn)(CPU *), int nstr, const int *idx) {
+    uint32_t tmp[4] = {0};
+    for (int k = 0; k < nstr; k++) {
+        uint32_t slot = c->esp + 4 + 4 * (uint32_t)idx[k], w = rd32(slot);
+        if (!w) continue;
+        size_t n = w_len(G2H(w)); char *b = malloc(n * 4 + 1); w_to_utf8(G2H(w), b, n * 4 + 1);
+        tmp[k] = gstrdup(b); free(b); wr32(slot, tmp[k]);
+    }
+    a_fn(c);
+    for (int k = 0; k < nstr; k++) if (tmp[k]) gfree(tmp[k]);
+}
+void I_kernel32_CreateFileA(CPU *); void I_kernel32_GetFileAttributesA(CPU *); void I_kernel32_DeleteFileA(CPU *);
+void I_kernel32_CreateDirectoryA(CPU *); void I_kernel32_RemoveDirectoryA(CPU *); void I_kernel32_MoveFileA(CPU *);
+void I_kernel32_CopyFileA(CPU *); void I_kernel32_SetCurrentDirectoryA(CPU *);
+#define FWD_W(name, ...) void I_kernel32_##name##W(CPU *c) { static const int ix[] = {__VA_ARGS__}; \
+    fwd_w(c, I_kernel32_##name##A, (int)(sizeof ix / sizeof ix[0]), ix); }
+FWD_W(CreateFile, 0) FWD_W(GetFileAttributes, 0) FWD_W(DeleteFile, 0) FWD_W(CreateDirectory, 0)
+FWD_W(RemoveDirectory, 0) FWD_W(MoveFile, 0, 1) FWD_W(CopyFile, 0, 1) FWD_W(SetCurrentDirectory, 0)
+SHIM(kernel32_SetFileAttributesW, 2) { return 1; }
+SHIM(kernel32_FlushFileBuffers, 1) { return 1; }
+SHIM(kernel32_GetFileSizeEx, 2) {   // via GetFileSize(h, &high)
+    void I_kernel32_GetFileSize(CPU *);
+    uint32_t h = ARG(0), out = ARG(1), hi = gcalloc(1, 4);
+    uint32_t a[2] = {h, hi}; uint32_t lo = call_a(c, I_kernel32_GetFileSize, 2, a); uint32_t high = rd32(hi); gfree(hi);
+    if (lo == 0xFFFFFFFFu && LAST_ERROR) return 0;
+    wr32(out, lo); wr32(out + 4, high); return 1;
+}
+SHIM(kernel32_GetCurrentDirectoryW, 2) {
+    void I_kernel32_GetCurrentDirectoryA(CPU *);
+    uint32_t n = ARG(0), buf = ARG(1), tmp = gmalloc(1024);
+    uint32_t a[2] = {1024, tmp}; call_a(c, I_kernel32_GetCurrentDirectoryA, 2, a);
+    uint16_t w[1024]; utf8_to_w(G2H(tmp), w, 1024); gfree(tmp);
+    uint32_t len = (uint32_t)w_len(w);
+    if (n <= len) return len + 1;
+    memcpy(G2H(buf), w, (len + 1) * 2); return len;
+}
+static uint32_t full_path(const char *in, char *out, size_t cap) {   // relative -> under the current directory
+    void I_kernel32_GetCurrentDirectoryA(CPU *);
+    if (!in) return 0;
+    if ((in[0] && in[1] == ':') || in[0] == '\\' || in[0] == '/') snprintf(out, cap, "%s", in);
+    else {
+        CPU *c = rt_cpu(); uint32_t tmp = gmalloc(1024);
+        uint32_t a[2] = {1024, tmp}, ea = c->eax; call_a(c, I_kernel32_GetCurrentDirectoryA, 2, a); c->eax = ea;
+        snprintf(out, cap, "%s\\%s", (char *)G2H(tmp), in); gfree(tmp);
+    }
+    for (char *p = out; *p; p++) if (*p == '/') *p = '\\';
+    return (uint32_t)strlen(out);
+}
+SHIM(kernel32_GetFullPathNameA, 4) {
+    char p[1024]; uint32_t len = full_path(STR(0), p, sizeof p);
+    if (ARG(1) <= len) return len + 1;
+    memcpy(G2H(ARG(2)), p, len + 1);
+    if (ARG(3)) { char *s = strrchr(G2H(ARG(2)), '\\'); wr32(ARG(3), s ? hg(s + 1) : ARG(2)); }
+    return len;
+}
+SHIM(kernel32_GetFullPathNameW, 4) {
+    char a[1024], p[1024]; if (!ARG(0)) return 0; w_to_utf8(WSTR(0), a, sizeof a);
+    full_path(a, p, sizeof p);
+    uint16_t w[1024]; utf8_to_w(p, w, 1024); uint32_t len = (uint32_t)w_len(w);
+    if (ARG(1) <= len) return len + 1;
+    memcpy(G2H(ARG(2)), w, (len + 1) * 2);
+    if (ARG(3)) { uint32_t last = 0; for (uint32_t i = 0; i < len; i++) if (w[i] == '\\') last = i + 1; wr32(ARG(3), ARG(2) + 2 * last); }
+    return len;
+}
+SHIM(kernel32_GetTempPathW, 2) {
+    uint16_t w[64]; utf8_to_w("C:\\Temp\\", w, 64); uint32_t len = (uint32_t)w_len(w);
+    if (ARG(0) <= len) return len + 1;
+    memcpy(G2H(ARG(1)), w, (len + 1) * 2); return len;
+}
+SHIM(kernel32_GetEnvironmentVariableW, 3) { LAST_ERROR = 203; return 0; }   // ERROR_ENVVAR_NOT_FOUND
+SHIM(kernel32_ExpandEnvironmentStringsA, 3) {
+    const char *s = STR(0); uint32_t n = (uint32_t)strlen(s) + 1;
+    if (ARG(2) >= n) memcpy(G2H(ARG(1)), s, n);
+    return n;
+}
+SHIM(kernel32_GetComputerNameW, 2) {
+    uint16_t w[16]; utf8_to_w("MAC", w, 16); uint32_t len = 3;
+    if (rd32(ARG(1)) <= len) { wr32(ARG(1), len + 1); LAST_ERROR = 111; return 0; }
+    memcpy(G2H(ARG(0)), w, 8); wr32(ARG(1), len); return 1;
+}
+SHIM(kernel32_GetProcessId, 1) { return 1000; }
+SHIM(kernel32_GetLocaleInfoW, 4) {   // English (US) for whatever is asked; enough for locale-name probes
+    uint16_t w[16]; utf8_to_w("en-US", w, 16); uint32_t len = 6;
+    if (!ARG(3)) return len;
+    if (ARG(3) < len) { LAST_ERROR = 122; return 0; }
+    memcpy(G2H(ARG(2)), w, len * 2); return len;
+}
+SHIM(kernel32_CompareStringA, 6) {   // (lcid, flags, s1, n1, s2, n2) -> 1 less, 2 equal, 3 greater
+    const char *a = STR(2), *b = STR(4); int32_t na = (int32_t)ARG(3), nb = (int32_t)ARG(5);
+    size_t la = na < 0 ? strlen(a) : (size_t)na, lb = nb < 0 ? strlen(b) : (size_t)nb;
+    int r = (ARG(1) & 1) ? strncasecmp(a, b, la < lb ? la : lb) : strncmp(a, b, la < lb ? la : lb);
+    if (!r) r = (la > lb) - (la < lb);
+    return r < 0 ? 1 : r > 0 ? 3 : 2;
+}
+SHIM(kernel32_FormatMessageA, 7) { return 0; }
+SHIM(kernel32_FormatMessageW, 7) { return 0; }
+SHIM(kernel32_LocalFree, 1) { return 0; }
+SHIM(kernel32_RaiseException, 4) {   // (code, flags, nargs, args)
+    if (ARG(0) == 0x406D1388u) {        // MSVC SetThreadName: only a debugger catches it; name the host thread and go on
+        uint32_t a = ARG(3);
+        if (a && ARG(2) >= 3 && rd32(a) == 0x1000 && rd32(a + 4)) {
+            char name[64]; snprintf(name, sizeof name, "%s", (const char *)G2H(rd32(a + 4)));
+            uint32_t tid = rd32(a + 8);
+            { void rt_hitch_thread_name(uint32_t tid, const char *name); rt_hitch_thread_name(tid == 0xFFFFFFFFu ? rt_thread()->tid : tid, name); }
+            if (tid == 0xFFFFFFFFu || tid == rt_thread()->tid) pthread_setname_np(name);
+            rt_log("[k32] thread 0x%x is \"%s\"", tid == 0xFFFFFFFFu ? rt_thread()->tid : tid, name);
+        }
+        return 0;
+    }
+    rt_fatal("RaiseException(code 0x%x, flags 0x%x) from 0x%x", ARG(0), ARG(1), rd32(c->esp));
+}
+SHIM(kernel32_RtlCaptureStackBackTrace, 4) { return 0; }
+SHIM(kernel32_RtlCaptureContext, 1) { return 0; }
+SHIM(kernel32_SuspendThread, 1) { return 0; }
+SHIM(kernel32_WaitForMultipleObjectsEx, 5) {
+    void I_kernel32_WaitForMultipleObjects(CPU *);
+    uint32_t a[4] = {ARG(0), ARG(1), ARG(2), ARG(3)};   // the 4-argument version, without "alertable"
+    return call_a(c, I_kernel32_WaitForMultipleObjects, 4, a);
+}
+SHIM(kernel32_PulseEvent, 1) { return 1; }
+SHIM(kernel32_CreateEventW, 4) {
+    void I_kernel32_CreateEventA(CPU *);
+    uint32_t nm = 0; if (ARG(3)) { char b[260]; w_to_utf8(WSTR(3), b, sizeof b); nm = gstrdup(b); }
+    uint32_t a[4] = {ARG(0), ARG(1), ARG(2), nm}; uint32_t h = call_a(c, I_kernel32_CreateEventA, 4, a);
+    if (nm) gfree(nm); return h;
+}
+SHIM(kernel32_OpenEventW, 3) { LAST_ERROR = 2; return 0; }
+SHIM(kernel32_OpenProcess, 3) { LAST_ERROR = 5; return 0; }
+SHIM(kernel32_GetExitCodeProcess, 2) { if (ARG(1)) wr32(ARG(1), 0); return 1; }
+SHIM(kernel32_CreateProcessW, 10) { LAST_ERROR = 2; return 0; }
+SHIM(kernel32_PeekNamedPipe, 6) { return 0; }
+SHIM(kernel32_VerifyVersionInfoW, 4) { return 1; }
+SHIM(kernel32_GetFileTime, 4) { for (int i = 1; i <= 3; i++) if (ARG(i)) wr64(ARG(i), 0); return 1; }
+SHIM(kernel32_SystemTimeToFileTime, 2) {
+    uint32_t s = ARG(0); struct tm t = {0};
+    t.tm_year = rd16(s) - 1900; t.tm_mon = rd16(s + 2) - 1; t.tm_mday = rd16(s + 6);
+    t.tm_hour = rd16(s + 8); t.tm_min = rd16(s + 10); t.tm_sec = rd16(s + 12);
+    int64_t secs = (int64_t)timegm(&t);
+    wr64(ARG(1), (uint64_t)(secs + 11644473600ll) * 10000000ull + rd16(s + 14) * 10000ull);
+    return 1;
+}
+// resources of the exe (module 0 or the image base): the .rsrc tree is type -> name -> language, each level an
+// IMAGE_RESOURCE_DIRECTORY (16 bytes; named count at +12, id count at +14) followed by 8-byte entries
+// {name or id, offset}; a high bit in the offset means "subdirectory", in the name "string at this offset"
+// (u16 length + UTF-16). The HRSRC returned is the guest address of the IMAGE_RESOURCE_DATA_ENTRY {rva, size, ...}.
+static uint32_t rsrc_root(uint32_t mod) {
+    uint32_t base = rd32(rt_peb + 0x08);
+    if (mod && mod != base) return 0;
+    uint32_t pe = base + rd32(base + 0x3C);
+    if (rd32(pe) != 0x4550) return 0;
+    uint32_t rva = rd32(pe + 0x18 + 0x60 + 2 * 8);   // optional header (PE32) data directory 2: resources
+    return rva ? base + rva : 0;
+}
+static uint32_t rsrc_find(uint32_t root, uint32_t dir, uint32_t key) {   // -> the matching entry's offset field, or 0
+    uint32_t named = rd16(dir + 12), ids = rd16(dir + 14);
+    int is_id = (key >> 16) == 0; uint32_t id = key;
+    const uint16_t *w = is_id ? NULL : (const uint16_t *)G2H(key);
+    if (w && w[0] == '#') { id = 0; for (w++; *w >= '0' && *w <= '9'; w++) id = id * 10 + (*w - '0'); is_id = 1; }
+    for (uint32_t i = 0; i < named + ids; i++) {
+        uint32_t e = dir + 16 + i * 8, n = rd32(e);
+        if (is_id) { if (!(n & 0x80000000u) && n == id) return rd32(e + 4); continue; }
+        if (!(n & 0x80000000u)) continue;
+        uint32_t str = root + (n & 0x7FFFFFFFu), len = rd16(str), k = 0;
+        for (; k < len && w[k] && towupper(w[k]) == towupper(rd16(str + 2 + k * 2)); k++) {}
+        if (k == len && !w[k]) return rd32(e + 4);
+    }
+    return 0;
+}
+SHIM(kernel32_FindResourceW, 3) {   // (module, name, type)
+    uint32_t root = rsrc_root(ARG(0)), o;
+    if (!root) { LAST_ERROR = 1812; return 0; }                                       // ERROR_RESOURCE_DATA_NOT_FOUND
+    if (!((o = rsrc_find(root, root, ARG(2))) & 0x80000000u)) { LAST_ERROR = 1813; return 0; }   // ERROR_RESOURCE_TYPE_NOT_FOUND
+    if (!((o = rsrc_find(root, root + (o & 0x7FFFFFFFu), ARG(1))) & 0x80000000u)) { LAST_ERROR = 1814; return 0; }   // ..._NAME_NOT_FOUND
+    uint32_t lang = root + (o & 0x7FFFFFFFu);
+    if (rd16(lang + 12) + rd16(lang + 14) == 0) { LAST_ERROR = 1815; return 0; }
+    o = rd32(lang + 16 + 4);                                                           // the first language
+    if (o & 0x80000000u) { LAST_ERROR = 1815; return 0; }
+    return root + o;
+}
+SHIM(kernel32_LoadResource, 2) { return ARG(1) ? rd32(rt_peb + 0x08) + rd32(ARG(1)) : 0; }   // (module, HRSRC) -> the data
+SHIM(kernel32_LockResource, 1) { return ARG(0); }
+SHIM(kernel32_SizeofResource, 2) { return ARG(1) ? rd32(ARG(1) + 4) : 0; }
+// FindFirstFileW/FindNextFileW: forward to the A versions, then widen the WIN32_FIND_DATA name fields
+void I_kernel32_FindFirstFileA(CPU *); void I_kernel32_FindNextFileA(CPU *);
+static void find_widen(uint32_t a, uint32_t w) {   // WIN32_FIND_DATAA (320 bytes) -> W (592 bytes)
+    memmove(G2H(w), G2H(a), 44);
+    uint16_t n[260], alt[14]; char nm[260], al[14];
+    memcpy(nm, G2H(a + 44), 260); memcpy(al, G2H(a + 304), 14); nm[259] = 0; al[13] = 0;
+    utf8_to_w(nm, n, 260); utf8_to_w(al, alt, 14);
+    memcpy(G2H(w + 44), n, 520); memcpy(G2H(w + 564), alt, 28);
+}
+SHIM(kernel32_FindFirstFileW, 2) {
+    char p[1024]; w_to_utf8(WSTR(0), p, sizeof p);
+    uint32_t ps = gstrdup(p), a = gcalloc(1, 320), w = ARG(1);
+    uint32_t args[2] = {ps, a}; uint32_t h = call_a(c, I_kernel32_FindFirstFileA, 2, args); if (h != 0xFFFFFFFFu) find_widen(a, w);
+    gfree(ps); gfree(a); return h;
+}
+SHIM(kernel32_FindNextFileW, 2) {
+    uint32_t a = gcalloc(1, 320), w = ARG(1);
+    uint32_t args[2] = {ARG(0), a}; uint32_t r = call_a(c, I_kernel32_FindNextFileA, 2, args); if (r) find_widen(a, w);
+    gfree(a); return r;
+}
+// consoles: the game has none
+SHIM(kernel32_SetConsoleCtrlHandler, 2) { return 1; }
+SHIM(kernel32_WriteConsoleW, 5) { char b[2048]; uint32_t n = ARG(2) < 1000 ? ARG(2) : 1000; uint16_t w[1001];
+    memcpy(w, G2H(ARG(1)), n * 2); w[n] = 0; w_to_utf8(w, b, sizeof b); fprintf(stderr, "%s", b);
+    if (ARG(3)) wr32(ARG(3), ARG(2)); return 1; }
+SHIM(kernel32_SetConsoleTextAttribute, 2) { return 1; }
+SHIM(kernel32_SetConsoleTitleW, 1) { return 1; }
+SHIM(kernel32_FreeConsole, 0) { return 1; }
+SHIM(kernel32_AllocConsole, 0) { return 0; }
+SHIM(kernel32_SetConsoleScreenBufferSize, 2) { return 0; }
+SHIM(kernel32_GetConsoleScreenBufferInfo, 2) { return 0; }
+SHIM(kernel32_GetConsoleWindow, 0) { return 0; }
+SHIM(kernel32_SetStdHandle, 2) { return 1; }
+
+// ---------------- reached through GetProcAddress (Blacklight: Retribution) ----------------
+void rt_register_export(const char *dll, const char *name, gfn fn);   // imports.c
+SHIM(kernel32_InitializeCriticalSectionAndSpinCount, 2) { cs_init_fields(ARG(0)); cs_get(ARG(0)); return 1; }
+SHIM(kernel32_IsWow64Process, 2) { if (ARG(1)) wr32(ARG(1), 0); return 1; }   // a plain 32-bit Windows
+__attribute__((constructor)) static void register_k32_extras(void) {
+    rt_register_export("kernel32", "InitializeCriticalSectionAndSpinCount", I_kernel32_InitializeCriticalSectionAndSpinCount);
+    rt_register_export("kernel32", "IsWow64Process", I_kernel32_IsWow64Process);
+}
+
+// ---------------- batch 7 (Blacklight: Retribution's DLLs): what the VC 2008/2010 CRTs and their DLLs call ----------------
+SHIM(kernel32_DisableThreadLibraryCalls, 1) { return 1; }
+SHIM(kernel32_ExitThread, 1) { rt_thread_exit_now(ARG(0)); return 0; }
+SHIM(kernel32_TerminateThread, 2) { return 0; }
+SHIM(kernel32_TerminateProcess, 2) { rt_log("[k32] TerminateProcess(%u) from 0x%x", ARG(1), rd32(c->esp)); fflush(NULL); _exit((int)ARG(1)); }
+SHIM(kernel32_UnhandledExceptionFilter, 1) { return 0; }   // EXCEPTION_CONTINUE_SEARCH
+SHIM(kernel32_RtlUnwind, 4) { return 0; }                   // no SEH frames are ever unwound here
+SHIM(kernel32_GetVersion, 0) { return 0x1DB10106u; }        // 6.1 build 7601
+SHIM(kernel32_GetVersionExA, 1) {   // OSVERSIONINFO(EX)A
+    uint32_t p = ARG(0); if (!p) return 0;
+    wr32(p + 4, 6); wr32(p + 8, 1); wr32(p + 12, 7601); wr32(p + 16, 2);
+    memset(G2H(p + 20), 0, 128); memcpy(G2H(p + 20), "Service Pack 1", 15);
+    if (rd32(p) >= 156) { wr16(p + 148, 1); wr16(p + 150, 0); wr16(p + 152, 0x0100); wr8(p + 154, 1); }
+    return 1;
+}
+SHIM(kernel32_GlobalMemoryStatus, 1) {   // MEMORYSTATUS: 32-bit counts, capped as on a 32-bit process
+    uint32_t p = ARG(0); wr32(p, 32); wr32(p + 4, 30);
+    wr32(p + 8, 0x7FFFFFFFu); wr32(p + 12, 0x60000000u); wr32(p + 16, 0x7FFFFFFFu); wr32(p + 20, 0x60000000u);
+    wr32(p + 24, 0x7FFE0000u); wr32(p + 28, 0x60000000u); return 0;
+}
+SHIM(kernel32_GetModuleFileNameA, 3) {
+    const RtModule *m = ARG(0) ? rt_module_at(ARG(0)) : NULL;
+    char p[512]; snprintf(p, sizeof p, "%s\\%s", rt_game.win_dir, m ? m->name : rt_game.exe);
+    uint32_t n = ARG(2), len = (uint32_t)strlen(p); if (!n) return 0;
+    if (len >= n) { len = n - 1; LAST_ERROR = 122; }
+    memcpy(G2H(ARG(1)), p, len); wr8(ARG(1) + len, 0); return len;
+}
+SHIM(kernel32_GetStartupInfoA, 1) { memset(G2H(ARG(0)), 0, 68); wr32(ARG(0), 68); return 0; }
+SHIM(kernel32_SetHandleCount, 1) { return ARG(0); }
+// environment: empty
+static uint32_t env_block(void) { static uint32_t b; if (!b) b = gcalloc(1, 8); return b; }
+SHIM(kernel32_GetEnvironmentStrings, 0) { return env_block(); }
+SHIM(kernel32_GetEnvironmentStringsW, 0) { return env_block(); }
+SHIM(kernel32_FreeEnvironmentStringsA, 1) { return 1; }
+SHIM(kernel32_FreeEnvironmentStringsW, 1) { return 1; }
+// code pages and locale: Windows-1252, US English
+SHIM(kernel32_GetACP, 0) { return 1252; }
+SHIM(kernel32_GetOEMCP, 0) { return 437; }
+SHIM(kernel32_IsValidCodePage, 1) { return 1; }
+SHIM(kernel32_GetCPInfo, 2) { uint32_t p = ARG(1); memset(G2H(p), 0, 20); wr32(p, 1); wr8(p + 4, '?'); return 1; }
+SHIM(kernel32_GetLocaleInfoA, 4) {
+    const char *v = "en-US"; uint32_t len = 6;
+    if (!ARG(3)) return len;
+    if (ARG(3) < len) { LAST_ERROR = 122; return 0; }
+    memcpy(G2H(ARG(2)), v, len); return len;
+}
+static uint16_t ctype1(uint32_t ch) {
+    if (ch >= 128) return ch >= 0xC0 ? 0x100 | 0x2 : 0;
+    uint16_t f = 0;
+    if (isupper((int)ch)) f |= 0x1; if (islower((int)ch)) f |= 0x2; if (isdigit((int)ch)) f |= 0x4; if (isspace((int)ch)) f |= 0x8;
+    if (ispunct((int)ch)) f |= 0x10; if (iscntrl((int)ch)) f |= 0x20; if (ch == ' ' || ch == '\t') f |= 0x40; if (isxdigit((int)ch)) f |= 0x80;
+    if (isalpha((int)ch)) f |= 0x100;
+    return f;
+}
+SHIM(kernel32_GetStringTypeW, 4) {   // (CT_CTYPE1, src, n, out WORD[])
+    const uint16_t *s = WSTR(1); int32_t n = (int32_t)ARG(2); if (n < 0) n = (int32_t)w_len(s) + 1;
+    for (int32_t i = 0; i < n; i++) wr16(ARG(3) + 2u * (uint32_t)i, ARG(0) == 1 ? ctype1(s[i]) : 0);
+    return 1;
+}
+SHIM(kernel32_GetStringTypeA, 5) {   // (lcid, CT_CTYPE1, src, n, out)
+    const uint8_t *s = G2H(ARG(2)); int32_t n = (int32_t)ARG(3); if (n < 0) n = (int32_t)strlen((const char *)s) + 1;
+    for (int32_t i = 0; i < n; i++) wr16(ARG(4) + 2u * (uint32_t)i, ARG(1) == 1 ? ctype1(s[i]) : 0);
+    return 1;
+}
+SHIM(kernel32_LCMapStringW, 6) {   // (lcid, flags, src, n, dst, dstn): LCMAP_LOWERCASE 0x100 / UPPERCASE 0x200, else a copy
+    const uint16_t *s = WSTR(2); int32_t n = (int32_t)ARG(3); if (n < 0) n = (int32_t)w_len(s) + 1;
+    if (!ARG(5)) return (uint32_t)n;
+    if ((int32_t)ARG(5) < n) { LAST_ERROR = 122; return 0; }
+    for (int32_t i = 0; i < n; i++) { uint16_t ch = s[i];
+        if (ch < 128) { if (ARG(1) & 0x100) ch = (uint16_t)tolower(ch); if (ARG(1) & 0x200) ch = (uint16_t)toupper(ch); }
+        wr16(ARG(4) + 2u * (uint32_t)i, ch); }
+    return (uint32_t)n;
+}
+SHIM(kernel32_LCMapStringA, 6) {
+    const char *s = STR(2); int32_t n = (int32_t)ARG(3); if (n < 0) n = (int32_t)strlen(s) + 1;
+    if (!ARG(5)) return (uint32_t)n;
+    if ((int32_t)ARG(5) < n) { LAST_ERROR = 122; return 0; }
+    for (int32_t i = 0; i < n; i++) { int ch = (uint8_t)s[i];
+        if (ARG(1) & 0x100) ch = tolower(ch); if (ARG(1) & 0x200) ch = toupper(ch);
+        wr8(ARG(4) + (uint32_t)i, (uint8_t)ch); }
+    return (uint32_t)n;
+}
+// heaps: one heap underneath (HeapAlloc already ignores which)
+SHIM(kernel32_HeapCreate, 3) { return 0x00360000u; }
+SHIM(kernel32_HeapDestroy, 1) { return 1; }
+SHIM(kernel32_HeapReAlloc, 4) {   // (heap, flags, ptr, size); HEAP_ZERO_MEMORY zeroes the grown part
+    uint32_t old = ARG(2) ? gmsize(ARG(2)) : 0, p = grealloc(ARG(2), ARG(3));
+    if (p && (ARG(1) & 8) && ARG(3) > old) memset(G2H(p + old), 0, ARG(3) - old);
+    return p;
+}
+SHIM(kernel32_HeapSize, 3) { return ARG(2) ? gmsize(ARG(2)) : 0xFFFFFFFFu; }
+SHIM(kernel32_HeapValidate, 3) { return 1; }
+SHIM(kernel32_HeapWalk, 2) { LAST_ERROR = 259; return 0; }
+// file mappings: not provided (callers fall back to reading)
+SHIM(kernel32_CreateFileMappingA, 6) { LAST_ERROR = 50; return 0; }
+SHIM(kernel32_MapViewOfFile, 5) { LAST_ERROR = 50; return 0; }
+SHIM(kernel32_UnmapViewOfFile, 1) { return 1; }
+// consoles
+SHIM(kernel32_GetConsoleCP, 0) { return 437; }
+SHIM(kernel32_GetConsoleOutputCP, 0) { return 437; }
+SHIM(kernel32_GetConsoleMode, 2) { return 0; }
+SHIM(kernel32_FlushConsoleInputBuffer, 1) { return 1; }
+SHIM(kernel32_WriteConsoleA, 5) { fwrite(G2H(ARG(1)), 1, ARG(2), stderr); if (ARG(3)) wr32(ARG(3), ARG(2)); return 1; }

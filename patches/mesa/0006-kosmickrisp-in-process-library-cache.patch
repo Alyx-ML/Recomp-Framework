@@ -1,0 +1,67 @@
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -34,6 +34,22 @@
+ }
+ 
+ /* Library */
++/* In-process cache of compiled libraries, keyed by the MSL source and compile
++ * options: Vulkan pipelines that share a shader (DXVK makes one per render
++ * state) would otherwise send the same source through the Metal compiler
++ * again, stalling the draw that needed the pipeline. Libraries are immutable
++ * and thread-safe, so one is handed to every caller (retained per caller). */
++#include <os/lock.h>
++static NSMutableDictionary<NSString *, id<MTLLibrary>> *lib_cache;
++static os_unfair_lock lib_cache_lock = OS_UNFAIR_LOCK_INIT;
++static unsigned long lib_cache_hits, lib_cache_misses;
++
++static mtl_library *
++mtl_new_library_uncached(mtl_compiler *compiler, const char *src,
++                         enum mtl_language_version msl_version,
++                         enum mtl_math_mode math_mode,
++                         enum mtl_math_floating_point_functions math_fp_fns);
++
+ mtl_library *
+ mtl_new_library(mtl_compiler *compiler, const char *src,
+                 enum mtl_language_version msl_version,
+@@ -41,6 +57,41 @@
+                 enum mtl_math_floating_point_functions math_fp_fns)
+ {
+    @autoreleasepool {
++      NSString *key = [NSString stringWithFormat:@"%d/%d/%d/%p/%s", (int)msl_version, (int)math_mode,
++                                                 (int)math_fp_fns, compiler, src];
++      os_unfair_lock_lock(&lib_cache_lock);
++      if (!lib_cache)
++         lib_cache = [NSMutableDictionary new];
++      id<MTLLibrary> hit = [lib_cache[key] retain];
++      if (hit)
++         lib_cache_hits++;
++      else
++         lib_cache_misses++;
++      unsigned long hits = lib_cache_hits, misses = lib_cache_misses;
++      os_unfair_lock_unlock(&lib_cache_lock);
++      if (getenv("KK_LIBRARY_CACHE_STATS") && (hits + misses) % 500 == 0)
++         fprintf(stderr, "[kk] library cache: %lu hits, %lu compiles\n", hits, misses);
++      if (hit)
++         return hit;
++
++      id<MTLLibrary> lib = (id<MTLLibrary>)mtl_new_library_uncached(compiler, src, msl_version, math_mode, math_fp_fns);
++      if (lib) {
++         os_unfair_lock_lock(&lib_cache_lock);
++         if (!lib_cache[key])
++            lib_cache[key] = lib;
++         os_unfair_lock_unlock(&lib_cache_lock);
++      }
++      return lib;
++   }
++}
++
++static mtl_library *
++mtl_new_library_uncached(mtl_compiler *compiler, const char *src,
++                         enum mtl_language_version msl_version,
++                         enum mtl_math_mode math_mode,
++                         enum mtl_math_floating_point_functions math_fp_fns)
++{
++   @autoreleasepool {
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+       NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
+ 

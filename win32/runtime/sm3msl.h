@@ -8,7 +8,7 @@
 #define SM3_BUFFER_BASE 16        // Metal buffer index of constant buffer 0; vertex streams use buffer(0..15)
 #define SM3_MAX_IO 16
 #define SM3_FC_ALPHA_TEST 0        // pixel: function constant (bool) enabling the alpha test (false: no discard)
-#define SM3_ATTR_SCALE_BUFFER 30  // vertex: float[16] scale per input attribute (integer formats bound normalized)
+#define SM3_ATTR_SCALE_BUFFER 30  // vertex: float4[16] scale per input attribute (integer formats bound normalized)
 
 enum {                            // constant buffers: buffer(SM3_BUFFER_BASE + k)
     SM3_CBV_FLOAT,                // float4 c[256] (vertex) / c[224] (pixel)

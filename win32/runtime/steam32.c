@@ -35,6 +35,8 @@ static struct {
     int (*BIsSubscribedApp)(void *, uint32_t);
     int (*BIsSubscribed)(void *);
     const char *(*GetIPCountry)(void *);
+    uint32_t (*GetAuthSessionTicket)(void *, void *, int, uint32_t *, const void *);   // newer SDKs: + identity (may be NULL)
+    void (*CancelAuthTicket)(void *, uint32_t);
     // ISteamRemoteStorage of the real client: the game's cloud files go to Steam Cloud (shared with Windows)
     void *rs;
     bool (*FileWrite)(void *, const char *, const void *, int32_t);
@@ -90,6 +92,8 @@ static void connect_client(void) {
     SYM(BIsDlcInstalled, "SteamAPI_ISteamApps_BIsDlcInstalled") SYM(BIsSubscribedApp, "SteamAPI_ISteamApps_BIsSubscribedApp")
     SYM(BIsSubscribed, "SteamAPI_ISteamApps_BIsSubscribed") SYM(GetIPCountry, "SteamAPI_ISteamUtils_GetIPCountry")
 #undef SYM
+    *(void **)&S.GetAuthSessionTicket = dlsym(h, "SteamAPI_ISteamUser_GetAuthSessionTicket");
+    *(void **)&S.CancelAuthTicket = dlsym(h, "SteamAPI_ISteamUser_CancelAuthTicket");
     void *(*user_v)(void) = accessor(h, "SteamUser", 24, 21), *(*friends_v)(void) = accessor(h, "SteamFriends", 18, 15);
     void *(*utils_v)(void) = accessor(h, "SteamUtils", 11, 9), *(*apps_v)(void) = accessor(h, "SteamApps", 9, 8);
     if (!user_v || !friends_v || !utils_v || !apps_v) { rt_log("[steam] libsteam_api.dylib is from an unsupported SDK: offline"); return; }
@@ -252,8 +256,88 @@ static uint64_t rs_GetQuota(CPU *c, Call *call) {    // (uint64 *total, uint64 *
     return 1;
 }
 
+// ---- ISteamClient (older games, e.g. SteamClient017: SteamAPI_Init then SteamClient()->GetISteamUser(hUser, hPipe,
+// "SteamUser019") and so on): every GetISteam* takes the interface version string as its last argument ----
+static uint32_t make_iface(const char *ver);
+static uint64_t cl_GetIface(CPU *c, Call *call, int nargs) {
+    const char *ver = STR_A(nargs - 1);
+    uint32_t r = ver ? make_iface(ver) : 0;
+    if (rt_verbose || !r) rt_log("[steam] ISteamClient interface %s -> 0x%x", ver ? ver : "(null)", r);
+    return r;
+}
+static uint64_t cl_Get3(CPU *c, Call *call) { return cl_GetIface(c, call, 3); }   // (hUser, hPipe, version)
+static uint64_t cl_Get2(CPU *c, Call *call) { return cl_GetIface(c, call, 2); }   // (hPipe, version)
+static uint64_t cl_Pipe(CPU *c, Call *call) { return 1; }
+static uint64_t u_BIsBehindNAT(CPU *c, Call *call) { return 0; }
+
+// ---- callbacks (old SDK: SteamAPI_RegisterCallback(CCallbackBase *, int id)) ----
+// CCallbackBase (32-bit MSVC): {vtable, uint8 flags, int id}; the vtable holds Run(void *, bool, SteamAPICall_t),
+// Run(void *) and GetCallbackSizeBytes() -- MSVC places the overloads of Run in reverse declaration order, so
+// Run(void *pvParam) is slot 1. Callbacks the runtime raises itself (GetAuthSessionTicketResponse) are queued and
+// delivered from the game's own SteamAPI_RunCallbacks, as Steam does.
+static struct { uint32_t obj; int id; } cbs[256]; static int ncbs;
+static struct { int id; uint8_t data[64]; uint32_t size; } pending[64]; static int npending;
+static pthread_mutex_t cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static void queue_callback(int id, const void *data, uint32_t size) {
+    pthread_mutex_lock(&cb_mu);
+    if (npending < 64 && size <= 64) { pending[npending].id = id; memcpy(pending[npending].data, data, size); pending[npending].size = size; npending++; }
+    pthread_mutex_unlock(&cb_mu);
+}
+static void run_callbacks(CPU *c) {
+    pthread_mutex_lock(&cb_mu);
+    int n = npending; typeof(pending[0]) q[64]; memcpy(q, pending, sizeof q[0] * (size_t)n); npending = 0;
+    uint32_t objs_for[64][16]; int nfor[64];
+    for (int i = 0; i < n; i++) { nfor[i] = 0; for (int k = 0; k < ncbs && nfor[i] < 16; k++) if (cbs[k].id == q[i].id) objs_for[i][nfor[i]++] = cbs[k].obj; }
+    pthread_mutex_unlock(&cb_mu);
+    for (int i = 0; i < n; i++) {
+        if (!nfor[i]) { rt_log("[steam] callback %d: nobody registered for it", q[i].id); continue; }
+        uint32_t buf = gmalloc(q[i].size ? q[i].size : 4); memcpy(G2H(buf), q[i].data, q[i].size);
+        for (int k = 0; k < nfor[i]; k++) {
+            uint32_t obj = objs_for[i][k], run = rd32(rd32(obj) + 4);
+            if (rt_verbose) rt_log("[steam] callback %d -> object 0x%x (Run 0x%x)", q[i].id, obj, run);
+            uint32_t save_ecx = c->ecx; c->ecx = obj;
+            guest_call(c, run, 1, &buf);   // thiscall Run(void *): the callee pops its argument, guest_call restores esp
+            c->ecx = save_ecx;
+        }
+        gfree(buf);
+    }
+}
+
+// GetAuthSessionTicket(void *ticket, int max, uint32 *len) -> HAuthTicket; the ticket comes from the Steam client;
+// GetAuthSessionTicketResponse_t (163: {HAuthTicket, EResult}) follows on the next RunCallbacks
+static uint64_t u_GetAuthSessionTicket(CPU *c, Call *call) {
+    uint32_t buf = A(0), max = A(1), lenp = A(2), len = 0, h = 0;
+    if (S.online && S.GetAuthSessionTicket && buf && max) h = S.GetAuthSessionTicket(S.user, G2H(buf), (int)max, &len, NULL);
+    if (!h) {   // offline: a fake ticket, accepted by servers that do not check it with Steam
+        h = 0x1234; len = max < 16 ? max : 16;
+        if (buf) for (uint32_t i = 0; i < len; i++) wr8(buf + i, (uint8_t)(0x40 + i));
+    }
+    if (lenp) wr32(lenp, len);
+    struct { uint32_t ticket, result; } r = {h, 1};   // k_EResultOK
+    queue_callback(163, &r, sizeof r);
+    rt_log("[steam] GetAuthSessionTicket -> handle 0x%x, %u bytes%s", h, len, S.online ? "" : " (offline)");
+    return h;
+}
+static uint64_t u_CancelAuthTicket(CPU *c, Call *call) { if (S.online && S.CancelAuthTicket && A(0) != 0x1234) S.CancelAuthTicket(S.user, A(0)); return 0; }
+
 typedef struct { const char *iface, *method; Impl fn; } ImplRow;
 static const ImplRow impls[] = {
+    {"ISteamClient", "CreateSteamPipe", cl_Pipe}, {"ISteamClient", "ConnectToGlobalUser", cl_Pipe}, {"ISteamClient", "BReleaseSteamPipe", ret1},
+    {"ISteamClient", "GetISteamUser", cl_Get3}, {"ISteamClient", "GetISteamGameServer", cl_Get3},
+    {"ISteamClient", "GetISteamFriends", cl_Get3}, {"ISteamClient", "GetISteamUtils", cl_Get2},
+    {"ISteamClient", "GetISteamMatchmaking", cl_Get3}, {"ISteamClient", "GetISteamMatchmakingServers", cl_Get3},
+    {"ISteamClient", "GetISteamGenericInterface", cl_Get3}, {"ISteamClient", "GetISteamUserStats", cl_Get3},
+    {"ISteamClient", "GetISteamGameServerStats", cl_Get3}, {"ISteamClient", "GetISteamApps", cl_Get3},
+    {"ISteamClient", "GetISteamNetworking", cl_Get3}, {"ISteamClient", "GetISteamRemoteStorage", cl_Get3},
+    {"ISteamClient", "GetISteamScreenshots", cl_Get3}, {"ISteamClient", "GetISteamHTTP", cl_Get3},
+    {"ISteamClient", "GetISteamUnifiedMessages", cl_Get3}, {"ISteamClient", "GetISteamController", cl_Get3},
+    {"ISteamClient", "GetISteamUGC", cl_Get3}, {"ISteamClient", "GetISteamAppList", cl_Get3},
+    {"ISteamClient", "GetISteamMusic", cl_Get3}, {"ISteamClient", "GetISteamMusicRemote", cl_Get3},
+    {"ISteamClient", "GetISteamHTMLSurface", cl_Get3}, {"ISteamClient", "GetISteamInventory", cl_Get3},
+    {"ISteamClient", "GetISteamVideo", cl_Get3}, {"ISteamClient", "GetISteamParentalSettings", cl_Get3},
+    {"ISteamClient", "SetWarningMessageHook", NULL},
+    {"ISteamUser", "BIsBehindNAT", u_BIsBehindNAT},
+    {"ISteamUser", "GetAuthSessionTicket", u_GetAuthSessionTicket}, {"ISteamUser", "CancelAuthTicket", u_CancelAuthTicket},
     {"ISteamUser", "GetHSteamUser", u_GetHSteamUser}, {"ISteamUser", "BLoggedOn", u_BLoggedOn},
     {"ISteamUser", "GetSteamID", u_GetSteamID}, {"ISteamUser", "GetUserDataFolder", u_GetUserDataFolder},
     {"ISteamFriends", "GetPersonaName", f_GetPersonaName},
@@ -339,7 +423,7 @@ static uint32_t make_iface(const char *ver) {
 CSHIM(steam_api_SteamInternal_SteamAPI_Init) { connect_client(); if (ARG(1)) wr8(ARG(1), 0); return 0; }
 CSHIM(steam_api_SteamAPI_IsSteamRunning) { connect_client(); return 1; }
 CSHIM(steam_api_SteamAPI_Shutdown) { return 0; }
-CSHIM(steam_api_SteamAPI_RunCallbacks) { if (S.online) S.RunCallbacks(); return 0; }
+CSHIM(steam_api_SteamAPI_RunCallbacks) { if (S.online) S.RunCallbacks(); run_callbacks(c); return 0; }
 CSHIM(steam_api_SteamAPI_GetHSteamUser) { return 1; }
 // ContextInit(ContextInitData *d): d = {void (*init)(void *ctx), counter, CSteamAPIContext ctx}; the SDK's inline
 // accessors call it on every use: the first time (counter differs) it runs `init`, which fills ctx through
@@ -358,7 +442,24 @@ CSHIM(steam_api_SteamInternal_ContextInit) {
 CSHIM(steam_api_SteamInternal_FindOrCreateUserInterface) { return STR(1) ? make_iface(STR(1)) : 0; }
 CSHIM(steam_api_SteamInternal_CreateInterface) { return STR(0) ? make_iface(STR(0)) : 0; }
 // callbacks the game registers (CCallbackBase objects): kept for when the client posts them; offline none fire
-CSHIM(steam_api_SteamAPI_RegisterCallback) { if (rt_verbose) rt_log("[steam] RegisterCallback(0x%x, %u)", ARG(0), ARG(1)); return 0; }
-CSHIM(steam_api_SteamAPI_UnregisterCallback) { return 0; }
+CSHIM(steam_api_SteamAPI_RegisterCallback) {
+    rt_log("[steam] RegisterCallback(0x%x, %u)", ARG(0), ARG(1));
+    pthread_mutex_lock(&cb_mu);
+    if (ncbs < 256) { cbs[ncbs].obj = ARG(0); cbs[ncbs].id = (int)ARG(1); ncbs++; }
+    pthread_mutex_unlock(&cb_mu);
+    return 0;
+}
+CSHIM(steam_api_SteamAPI_UnregisterCallback) {
+    pthread_mutex_lock(&cb_mu);
+    for (int k = 0; k < ncbs; k++) if (cbs[k].obj == ARG(0)) { cbs[k] = cbs[--ncbs]; break; }
+    pthread_mutex_unlock(&cb_mu);
+    return 0;
+}
 CSHIM(steam_api_SteamAPI_RegisterCallResult) { return 0; }
 CSHIM(steam_api_SteamAPI_UnregisterCallResult) { return 0; }
+
+// ---------------- older flat API (Blacklight: Retribution's steam_api.dll) ----------------
+CSHIM(steam_api_SteamAPI_Init) { connect_client(); return 1; }                 // bool: initialized
+CSHIM(steam_api_SteamAPI_RestartAppIfNecessary) { return 0; }                  // already running under Steam
+CSHIM(steam_api_SteamAPI_GetHSteamPipe) { return 1; }
+CSHIM(steam_api_SteamGameServer_Shutdown) { return 0; }

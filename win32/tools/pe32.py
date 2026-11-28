@@ -12,9 +12,12 @@ def dll_key(dll):
 
 
 class PE32:
-    def __init__(self, path):
+    def __init__(self, path, base=None):
+        """base: load the image there instead of its preferred base (a DLL recompiled as a module): the base
+        relocations are applied to the file bytes, so every absolute address the code and data hold is the new one."""
         self.path = path
         self.data = d = open(path, "rb").read()
+        if base is not None: self.data = d = self._rebase(d, base)
         e = struct.unpack_from("<I", d, 0x3C)[0]
         if d[e:e + 4] != b"PE\0\0": raise ValueError("not a PE file")
         nsec, = struct.unpack_from("<H", d, e + 6)
@@ -42,8 +45,61 @@ class PE32:
         self.iat = {}        # slot VA -> "dll!name" or "dll!#ord"
         self.imports = []    # (dll, name, slot)
         self.read_imports()
-        self.exports = {}
+        self.exports = {}    # ordinal -> (name or None, VA): code and data exports (forwarders skipped)
+        self.read_exports()
         self.tls = None
+
+    @staticmethod
+    def _rebase(d, new_base):
+        e = struct.unpack_from("<I", d, 0x3C)[0]
+        o = e + 24
+        old_base, = struct.unpack_from("<I", d, o + 28)
+        delta = (new_base - old_base) & 0xFFFFFFFF
+        if not delta: return d
+        nsec, = struct.unpack_from("<H", d, e + 6); optsz, = struct.unpack_from("<H", d, e + 20)
+        secs = []
+        for k in range(nsec):
+            s = o + optsz + 40 * k
+            vs, va, rs, ro = struct.unpack_from("<IIII", d, s + 8)
+            secs.append((va, max(vs, rs), ro, rs))
+        def foff(rva):
+            for va, size, ro, rs in secs:
+                if va <= rva < va + size: return ro + rva - va if rva - va < rs else None
+            return None
+        b = bytearray(d)
+        struct.pack_into("<I", b, o + 28, new_base)   # ImageBase in the header follows
+        rrva, rsize = struct.unpack_from("<II", d, o + 96 + 8 * 5)
+        p, end = foff(rrva), None
+        if p is None: raise ValueError("no relocations: the image cannot be moved")
+        end = p + rsize
+        n = 0
+        while p + 8 <= end:
+            page, bsize = struct.unpack_from("<II", d, p)
+            if bsize < 8: break
+            for k in range((bsize - 8) // 2):
+                ent, = struct.unpack_from("<H", d, p + 8 + 2 * k)
+                typ, off = ent >> 12, ent & 0xFFF
+                if typ == 0: continue
+                if typ != 3: raise ValueError("relocation type %d not supported" % typ)
+                fo = foff(page + off)
+                if fo is None: continue
+                v, = struct.unpack_from("<I", b, fo)
+                struct.pack_into("<I", b, fo, (v + delta) & 0xFFFFFFFF); n += 1
+            p += bsize
+        return bytes(b)
+
+    def read_exports(self):
+        rva, size = self.dirs[0] if self.dirs else (0, 0)
+        if not rva: return
+        a = self.base + rva
+        _, _, _, _, _, obase, nfun, nnames, afun, anames, aords = struct.unpack("<IIHHIIIIIII", self.read(a, 40))
+        names = {}
+        for k in range(nnames):
+            names[struct.unpack("<H", self.read(self.base + aords + 2 * k, 2))[0]] = self.cstr(self.base + self.u32(self.base + anames + 4 * k))
+        for k in range(nfun):
+            f = self.u32(self.base + afun + 4 * k)
+            if not f or rva <= f < rva + size: continue   # unused slot / forwarder ("dll.name" string)
+            self.exports[obase + k] = (names.get(k), self.base + f)
 
     def is_code(self, a):
         return any(va <= a < va + vs for _, va, vs, _, _, _ in self.code)

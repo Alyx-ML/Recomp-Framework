@@ -136,7 +136,8 @@ bool convert(const std::vector<uint32_t> &tokens, Info &info, std::string &msl, 
 
 // D3D9 converts integer vertex formats (UBYTE4, SHORT2/4) to float shader inputs without normalizing; Metal
 // can't. The runtime binds them as the normalized formats and every float input is scaled back by
-// rn_attr_scale[attribute] (buffer(SM3_ATTR_SCALE_BUFFER), 1 for other formats).
+// rn_attr_scale[attribute] (buffer(SM3_ATTR_SCALE_BUFFER), 1 for other formats): a float4, so the components a
+// two-component format doesn't have (z = 0, w = 1 filled in) stay as they are. Claude Fable - 2026-11-28
 std::string scale_inputs(const std::string &msl, const std::string &name) {
     size_t st = msl.find("struct " + name + "_in\n{");
     if (st == std::string::npos) return msl;
@@ -150,7 +151,7 @@ std::string scale_inputs(const std::string &msl, const std::string &name) {
     size_t ep = out.find("vertex " + name + "_out " + name + "(");
     if (ep == std::string::npos) return msl;
     size_t close = out.find(")\n{", ep);
-    out.insert(close, ", constant float* rn_attr_scale [[buffer(" + std::to_string(SM3_ATTR_SCALE_BUFFER) + ")]]");
+    out.insert(close, ", constant float4* rn_attr_scale [[buffer(" + std::to_string(SM3_ATTR_SCALE_BUFFER) + ")]]");
     size_t brace = out.find("{\n", ep) + 2;
     out.insert(brace, lines);
     return out;

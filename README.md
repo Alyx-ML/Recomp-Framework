@@ -238,6 +238,33 @@ A separate translator and runtime for i386 Mach-O executables. Games link agains
     query. `RT32_PACE=display` paces frames from the display (variable refresh), `RT32_WARM=1` draws once with
     each shader program when it is validated.
 
+## 32-bit Windows games (`win32/`)
+
+A translator and runtime for i386 PE executables (Direct3D 9 era games, e.g. Unreal Engine 3), sharing the approach
+of the x86-64 pipeline: guest memory is a 4 GiB reservation, Win32 APIs are native shims (`win32/runtime/`), and DLLs
+the game ships (PhysX, Ogg Vorbis, OpenSSL…) are translated as modules alongside the executable.
+
+| Area | |
+|---|---|
+| Direct3D 9 | `d3d9_metal.cpp` + `mtl_render.m`: a Direct3D 9 device on Metal (`RT_D3D9=metal`), with SM3 shaders converted by `sm3msl` (dxbc-spirv + SPIRV-Cross) and cached as Metal libraries and a pipeline archive; or DXVK on KosmicKrisp through `d3d9_bridge.cpp` |
+| Input | `user32.c` (window, cursor, capture), `dinput8.c` (buffered keyboard and mouse), `cocoa32.m` (the Cocoa host: window, fullscreen, mouse grab, Metal HUD) |
+| Audio | `dsound.c`: DirectSound 8 buffers mixed on CoreAudio |
+| Steam, network | `steam32.c` (Steamworks SDK 1.41 flat API), `winsock.c` |
+
+Settings of the Metal renderer:
+
+| Setting | |
+|---|---|
+| `RT_D3D9=metal` | Use the Metal renderer |
+| `RT_D3DM_OCCLUSION=0` | Answer every occlusion query "visible" (real queries are on by default) |
+| `RT_D3DM_OCC_WAIT_US=µs` | How long a frame may wait for occlusion results (default 1000) |
+| `RT_METAL_FRAMES=1..3` | Frames the CPU may queue ahead of the GPU (default 2) |
+| `RT_D3DM_NOVSYNC=1` | Present without waiting for the display |
+| `RT_METAL_HUD=1` | Start with Metal's performance HUD shown (Cmd+Shift+H toggles it; `RT_NO_METAL_HUD=1` disables it) |
+| `RT_METAL_NO_AUTOCACHE`, `RT_METAL_NO_ARCHIVE`, `RT_METAL_NO_STATE_CACHE`, `RT_METAL_FULL_CONSTS` | Turn off the shader cache build, the pipeline archive, the encoder state cache, per-shader constant uploads |
+| `RT_SHOT_DIR=dir` | Debug requests: a file `bb.req` / `rts.req` / `frame.req` there dumps the back buffer, all render targets, or logs the next frame's draws |
+| `RT_TRACE_KEYS=1` | Logs keys, mouse buttons (arriving, read, or flushed by the game), mouse capture and focus changes |
+
 ## Diagnostics (Windows x86-64)
 
 | Setting | |

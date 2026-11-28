@@ -7,6 +7,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <execinfo.h>
+#include <strings.h>
+#include <ctype.h>
 
 int rt_verbose;
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -21,6 +23,7 @@ void rt_fatal(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     fprintf(stderr, "[rt] fatal: "); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
     va_end(ap);
+    if (rt_game_on_fatal) rt_game_on_fatal();   // the game project can print what the game knew (an error message buffer)
     abort();
 }
 
@@ -31,7 +34,7 @@ void rt_fatal(const char *fmt, ...) {
 // (rt_guest_window_hook, e.g. a Metal renderer's newBufferWithBytesNoCopy) would keep seeing the old pages. Released
 // regions are marked dirty and zeroed when they are handed out again.
 #define VM_GRAN   0x10000u
-#define VM_LO     0x01000000u            // above the image (0x400000 + ~10 MB)
+#define VM_LO     0x01000000u            // above a typical image (0x400000 + ~10 MB); larger images are reserved at load
 #define VM_HI     0xFF000000u            // host-function trampolines live above
 #define VM_UNITS  ((VM_HI - VM_LO) / VM_GRAN)
 static uint32_t vm_owner[VM_UNITS];      // unit -> first unit of its allocation + 1 (0 = free)
@@ -107,6 +110,21 @@ int gvm_free(uint32_t addr) {
     if (u < vm_hint) vm_hint = u;
     pthread_mutex_unlock(&vm_mu);
     return 1;
+}
+
+// Mark [lo, hi) as one taken region so nothing is ever allocated there: the loaded image can reach above VM_LO
+// (Blacklight: Retribution's ends at 0x1dc1000), and a stack or heap block placed on it would overwrite its data
+static void gvm_reserve(uint32_t lo, uint32_t hi) {
+    if (hi <= VM_LO) return;
+    if (lo < VM_LO) lo = VM_LO;
+    uint32_t u0 = (lo - VM_LO) / VM_GRAN, u1 = (uint32_t)(((uint64_t)hi - VM_LO + VM_GRAN - 1) / VM_GRAN);
+    if (u1 > VM_UNITS) u1 = VM_UNITS;
+    pthread_mutex_lock(&vm_mu);
+    for (uint32_t u = u0; u < u1; u++) vm_owner[u] = u0 + 1;
+    vm_len[u0] = u1 - u0;
+    vm_commit_prot[u0] = 0x04;   // PAGE_READWRITE (the image is mapped read/write)
+    if (vm_hint < u1) vm_hint = u1;
+    pthread_mutex_unlock(&vm_mu);
 }
 
 int gvm_protect(uint32_t addr, uint32_t size, uint32_t prot) {
@@ -227,6 +245,101 @@ uint32_t rt_host_fn(gfn f, const char *name) {
     return HOSTFN_BASE + 16u * (uint32_t)i;
 }
 
+
+// ---------------- DLL modules (recompiled with the game: translator --module, rt_modules in modgen/modules.c) ----------------
+// Each DLL is loaded from the game folder at the base it was translated for, with its base relocations applied the
+// same way, so its data matches the code. Imports between modules (and the exe's imports from them) are bound to
+// the exporting module's code; everything else goes to the shims. DllMain runs (DLL_PROCESS_ATTACH) before the
+// exe's entry point, in rt_modules order.
+__attribute__((weak)) const RtModule *const rt_modules[] = {0};
+static const RtModule *mod_containing(uint32_t a) {
+    for (int i = 0; rt_modules[i]; i++) if (a >= rt_modules[i]->base && a < rt_modules[i]->base + rt_modules[i]->size) return rt_modules[i];
+    return NULL;
+}
+static int name_is(const char *full, const char *dll) {   // "C:\x\PhysXCore.dll" / "physxcore" / "PHYSXCORE.DLL" vs "PhysXCore.dll"
+    const char *b = full; for (const char *q = full; *q; q++) if (*q == '\\' || *q == '/') b = q + 1;
+    size_t n = strlen(b), m = strlen(dll);
+    if (n == m && !strcasecmp(b, dll)) return 1;
+    return m > 4 && n == m - 4 && !strncasecmp(b, dll, n) && !strcasecmp(dll + n, ".dll");
+}
+const RtModule *rt_module_find(const char *name) {
+    if (!name) return NULL;
+    for (int i = 0; rt_modules[i]; i++) if (name_is(name, rt_modules[i]->name)) return rt_modules[i];
+    return NULL;
+}
+const RtModule *rt_module_at(uint32_t base) { for (int i = 0; rt_modules[i]; i++) if (rt_modules[i]->base == base) return rt_modules[i]; return NULL; }
+uint32_t rt_module_export(const RtModule *m, const char *name, uint32_t ord) {
+    for (int i = 0; i < m->nexports; i++)
+        if (name ? (m->exports[i].name && !strcmp(m->exports[i].name, name)) : m->exports[i].ord == ord) return m->exports[i].va;
+    return 0;
+}
+static void load_module(const RtModule *m) {
+    char p[1300]; snprintf(p, sizeof p, "%s/%s", rt_game_dir, m->name);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) rt_fatal("can't open the DLL %s: %s", p, strerror(errno));
+    mprotect(G2H(m->base), (m->size + 0xFFF) & ~0xFFFu, PROT_READ | PROT_WRITE);
+    gvm_reserve(m->base, m->base + m->size);
+    pread(fd, G2H(m->base), 0x1000, 0);
+    for (int i = 0; i < m->nsections; i++) {
+        const GSection *s = &m->sections[i];
+        uint32_t n = s->fsize < s->vsize ? s->fsize : s->vsize; if (!s->vsize) n = s->fsize;
+        if (n && pread(fd, G2H(s->va), n, s->foff) != (ssize_t)n) rt_fatal("short read of %s in %s", s->name, m->name);
+    }
+    close(fd);
+    uint32_t pe = m->base + rd32(m->base + 0x3C), delta = m->base - m->pref_base, n = 0;
+    wr32(pe + 24 + 28, m->base);   // ImageBase
+    uint32_t rrva = rd32(pe + 24 + 96 + 5 * 8), rsize = rd32(pe + 24 + 96 + 5 * 8 + 4);
+    if (delta && rrva) {
+        for (uint32_t q = m->base + rrva, end = q + rsize; q + 8 <= end; ) {
+            uint32_t page = rd32(q), bs = rd32(q + 4);
+            if (bs < 8) break;
+            for (uint32_t k = 0; k < (bs - 8) / 2; k++) {
+                uint16_t ent = rd16(q + 8 + 2 * k);
+                if (ent >> 12 == 3) { uint32_t a = m->base + page + (ent & 0xFFF); wr32(a, rd32(a) + delta); n++; }
+            }
+            q += bs;
+        }
+    }
+    rt_log("[rt] module %s at 0x%x (%d functions, %u relocations)", m->name, m->base, m->nfuncs, n);
+}
+static void bind_one(const GImport *im, int host_too) {
+    char dll[64]; const char *bang = strchr(im->name, '!');
+    size_t k = bang ? (size_t)(bang - im->name) : 0; if (k >= sizeof dll) k = sizeof dll - 1;
+    memcpy(dll, im->name, k); dll[k] = 0;
+    const RtModule *t = rt_module_find(dll);
+    if (t) {
+        const char *n = bang + 1;
+        uint32_t va = n[0] == '#' ? rt_module_export(t, NULL, (uint32_t)atoi(n + 1)) : rt_module_export(t, n, 0);
+        if (va) { wr32(im->slot, va); return; }
+        rt_log("[rt] %s: no such export in %s (left to the shim)", im->name, t->name);
+    }
+    if (host_too) wr32(im->slot, rt_host_fn(im->fn, im->name));
+}
+static void bind_modules(void) {
+    if (!rt_modules[0]) return;
+    for (int i = 0; i < ngimports; i++) bind_one(&gimports[i], 0);                  // the exe's imports from modules
+    void rt_bind_crt_data_tab(const GImport *im, int n);   // crt.c: CRT variables (_acmdln, _adjust_fdiv...)
+    for (int j = 0; rt_modules[j]; j++) {
+        for (int i = 0; i < rt_modules[j]->nimports; i++) bind_one(&rt_modules[j]->imports[i], 1);
+        rt_bind_crt_data_tab(rt_modules[j]->imports, rt_modules[j]->nimports);
+    }
+}
+static void attach_modules(CPU *c) {
+    for (int i = 0; rt_modules[i]; i++) {
+        const RtModule *m = rt_modules[i];
+        if (!m->entry || m->entry == m->base) continue;
+        uint32_t a[3] = {m->base, 1, 0};   // DLL_PROCESS_ATTACH
+        uint32_t r = guest_call(c, m->entry, 3, a);
+        rt_log("[rt] %s DllMain(PROCESS_ATTACH) -> %u", m->name, r);
+    }
+}
+static int mod_dispatch(CPU *c, uint32_t t) {   // an indirect call into a module's code
+    const RtModule *m = mod_containing(t); if (!m) return 0;
+    int lo = 0, hi = m->nfuncs - 1;
+    while (lo <= hi) { int k = (lo + hi) / 2; if (m->funcs[k].addr == t) { m->funcs[k].fn(c); return 1; } if (m->funcs[k].addr < t) lo = k + 1; else hi = k - 1; }
+    return 0;
+}
+
 // ---------------- dispatch ----------------
 gfn *rt_fast_tab; uint32_t rt_fast_lo, rt_fast_n;
 
@@ -235,6 +348,14 @@ static const char *func_name(uint32_t a, char *buf, size_t n) {
         const char *s = hostnames[(a - HOSTFN_BASE) / 16];
         snprintf(buf, n, "%s", s ? s : "host fn"); return buf;
     }
+    const RtModule *md = mod_containing(a);
+    if (md) {
+        int lo = 0, hi = md->nfuncs - 1, best = -1;
+        while (lo <= hi) { int m = (lo + hi) / 2; if (md->funcs[m].addr <= a) { best = m; lo = m + 1; } else hi = m - 1; }
+        if (best < 0) snprintf(buf, n, "%s!0x%x", md->name, a);
+        else snprintf(buf, n, "%s!F_%x+0x%x", md->name, md->funcs[best].addr, a - md->funcs[best].addr);
+        return buf;
+    }
     int lo = 0, hi = ngfuncs - 1, best = -1;
     while (lo <= hi) { int m = (lo + hi) / 2; if (gfuncs[m].addr <= a) { best = m; lo = m + 1; } else hi = m - 1; }
     if (best < 0) snprintf(buf, n, "0x%x", a);
@@ -242,7 +363,7 @@ static const char *func_name(uint32_t a, char *buf, size_t n) {
     return buf;
 }
 
-static void guest_backtrace(CPU *c) {
+void guest_backtrace(CPU *c) {
     char b[96];
     fprintf(stderr, "[rt]   in %s  eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n",
             func_name(c->fn, b, sizeof b), c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
@@ -251,7 +372,7 @@ static void guest_backtrace(CPU *c) {
         uint32_t a = c->esp + 4 * k;
         if (a < c->stack_lo || a + 4 > c->stack_hi) break;
         uint32_t v = rds32(a);
-        if ((v >= gimage_base && v < gimage_base + gimage_size)) fprintf(stderr, " [%d]%s", k, func_name(v, b, sizeof b));
+        if ((v >= gimage_base && v < gimage_base + gimage_size) || mod_containing(v)) fprintf(stderr, " [%d]%s", k, func_name(v, b, sizeof b));
     }
     fprintf(stderr, "\n");
 }
@@ -269,6 +390,7 @@ void call_ind_slow(CPU *c, uint32_t t) {
         if (gfuncs[m].addr == t) { gfuncs[m].fn(c); return; }
         if (gfuncs[m].addr < t) lo = m + 1; else hi = m - 1;
     }
+    if (mod_dispatch(c, t)) return;
     char b[96];
     fprintf(stderr, "[rt] indirect call/jump to unknown address 0x%x (return address %s)\n", t, func_name(rds32(c->esp), b, sizeof b));
     guest_backtrace(c);
@@ -396,6 +518,30 @@ static uint32_t next_tid = 0x100;
 RtThread *rt_thread(void) { return pthread_getspecific(thread_key); }
 CPU *rt_cpu(void) { RtThread *t = rt_thread(); return t ? t->cpu : NULL; }
 
+// Static TLS (__declspec(thread)): the image's TLS directory names a template (initialized data + zero fill) and the
+// variable that receives the module's TLS index. Every thread gets its own copy of the template in slot 0 of the
+// array at TEB+0x2C; the exe's index is 0. TLS callbacks are not run (logged if an image has any).
+static uint32_t tls_start, tls_end, tls_zero;
+static void rt_tls_init(void) {
+    uint32_t pe = gimage_base + rd32(gimage_base + 0x3C);
+    if (rd16(pe + 0x18) != 0x10B) return;                       // PE32 optional header
+    uint32_t rva = rd32(pe + 0x18 + 96 + 9 * 8), size = rd32(pe + 0x18 + 96 + 9 * 8 + 4);
+    if (!rva || !size) return;
+    uint32_t d = gimage_base + rva;
+    tls_start = rd32(d); tls_end = rd32(d + 4); tls_zero = rd32(d + 16);
+    uint32_t index = rd32(d + 8), callbacks = rd32(d + 12);
+    if (index) wr32(index, 0);
+    if (callbacks && rd32(callbacks)) rt_log("[rt] the image has TLS callbacks (first 0x%x): not run", rd32(callbacks));
+    if (rt_verbose) rt_log("[rt] static TLS: template 0x%x-0x%x + %u zero bytes, index at 0x%x", tls_start, tls_end, tls_zero, index);
+}
+static void rt_tls_thread_block(uint32_t array) {
+    uint32_t data = tls_end > tls_start ? tls_end - tls_start : 0, n = data + tls_zero;
+    if (!n) return;
+    uint32_t blk = gcalloc(1, (n + 15) & ~15u);
+    if (data) memcpy(G2H(blk), G2H(tls_start), data);
+    wr32(array, blk);
+}
+
 uint32_t rt_teb_alloc(RtThread *t, uint32_t stack_lo, uint32_t stack_hi) {
     uint32_t teb = gvm_alloc(0, 0x2000, 1, 4);
     wr32(teb + 0x00, 0xFFFFFFFFu);        // ExceptionList: end of the SEH chain
@@ -404,7 +550,8 @@ uint32_t rt_teb_alloc(RtThread *t, uint32_t stack_lo, uint32_t stack_hi) {
     wr32(teb + 0x18, teb);                // Self
     wr32(teb + 0x20, 0x10);               // ClientId.UniqueProcess
     wr32(teb + 0x24, t->tid);             // ClientId.UniqueThread
-    wr32(teb + 0x2C, teb + 0x1000);       // ThreadLocalStoragePointer (static TLS array; the exe has none)
+    wr32(teb + 0x2C, teb + 0x1000);       // ThreadLocalStoragePointer: static TLS array, slot 0 = the exe's block
+    rt_tls_thread_block(teb + 0x1000);
     wr32(teb + 0x30, rt_peb);             // ProcessEnvironmentBlock
     t->teb = teb;
     return teb;
@@ -426,7 +573,132 @@ RtThread *rt_thread_new(uint32_t stack_size) {
     c->fsbase = rt_teb_alloc(t, c->stack_lo, c->stack_hi);
     return t;
 }
-void rt_thread_attach(RtThread *t) { pthread_setspecific(thread_key, t); }
+// ---- RT_HITCH_TRACE=<ms> (default 40): a profiler for stalled frames only. While no Present has happened for that
+// long, the game's main thread and its rendering thread are sampled every millisecond (a signal; the handler stores the
+// call stack); every 20 s and at exit the totals are printed: where the stalls' time went, by innermost function
+// ("self") and by runtime function anywhere on the stack ("incl": import shims I_*, runtime helpers).
+#include <dlfcn.h>
+_Atomic uint64_t rt_last_present_ns;   // time of the last Present (d3d9_bridge.cpp calls rt_note_present)
+void rt_note_present(void) { rt_last_present_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC); }
+static pthread_t hitch_threads[128]; static uint32_t hitch_tids[128]; static uint8_t hitch_sampled[128]; static _Atomic int n_hitch_threads;
+// a thread got its name (kernel32.c, the SetThreadName exception): the rendering thread is sampled too
+void rt_hitch_thread_name(uint32_t tid, const char *name) {
+    for (int i = 0; i < n_hitch_threads && i < 128; i++) if (hitch_tids[i] == tid) hitch_sampled[i] = !strncmp(name, "RenderingThread", 15);
+}
+#define HS_DEPTH 28
+#define HS_MAX 1500000
+static struct { uint8_t thread, n; void *pc[HS_DEPTH]; } *hs; static _Atomic int n_hs;
+static pthread_t hitch_host[3];   // DXVK's submit, queue and command-stream threads (found by name)
+static pthread_t hitch_other[96]; static int n_hitch_other;   // every other host thread (DXVK's compiler workers, GCD workers)
+#include <mach/mach.h>
+static void hitch_find_host_threads(void) {
+    thread_act_array_t list; mach_msg_type_number_t n = 0;
+    if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS) return;
+    static const char *names[3] = {"dxvk-submit", "dxvk-queue", "dxvk-cs"};
+    for (mach_msg_type_number_t i = 0; i < n; i++) {
+        pthread_t p = pthread_from_mach_thread_np(list[i]); char nm[64] = "";
+        if (!p || pthread_equal(p, pthread_self())) { mach_port_deallocate(mach_task_self(), list[i]); continue; }
+        int known = 0;
+        if (!pthread_getname_np(p, nm, sizeof nm)) for (int k = 0; k < 3; k++) if (!strcmp(nm, names[k])) { hitch_host[k] = p; known = 1; }
+        for (int k = 0; k < n_hitch_threads && k < 128; k++) if (pthread_equal(hitch_threads[k], p)) known = 1;
+        if (!known && n_hitch_other < 96 && strncmp(nm, "dxvk-shader", 11) == 0) hitch_other[n_hitch_other++] = p;
+        mach_port_deallocate(mach_task_self(), list[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof *list);
+}
+static void hitch_handler(int sig) {
+    (void)sig;
+    int i = n_hs++; if (i >= HS_MAX) { n_hs = HS_MAX; return; }
+    void *bt[HS_DEPTH + 2]; int n = backtrace(bt, HS_DEPTH + 2);
+    int self = 1; pthread_t me = pthread_self();
+    if (pthread_equal(hitch_threads[0], me)) self = 0;
+    else { for (int k = 0; k < 3; k++) if (hitch_host[k] && pthread_equal(hitch_host[k], me)) self = 2 + k;
+           for (int k = 0; k < n_hitch_other; k++) if (pthread_equal(hitch_other[k], me)) self = 5; }
+    // bt[0] is this handler, bt[1] the signal trampoline, bt[2] the interrupted code
+    hs[i].thread = (uint8_t)self; hs[i].n = (uint8_t)(n > 2 ? n - 2 : 0);
+    for (int k = 2; k < n; k++) hs[i].pc[k - 2] = bt[k];
+}
+typedef struct { const char *name; int self, incl; } HitchSym;
+static int hitch_cmp_self(const void *a, const void *b) { return ((const HitchSym *)b)->self - ((const HitchSym *)a)->self; }
+static int hitch_cmp_incl(const void *a, const void *b) { return ((const HitchSym *)b)->incl - ((const HitchSym *)a)->incl; }
+static int hitch_stalls; static double hitch_ms;
+static void hitch_report(void) {
+    static const char *gname[6] = {"main", "render", "dxvk-submit", "dxvk-queue", "dxvk-cs", "dxvk-shader workers"};
+    static HitchSym *tab; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    if (!tab) tab = calloc(8192, sizeof *tab);
+    int n = n_hs; if (n > HS_MAX) n = HS_MAX;
+    fprintf(stderr, "[hitch] ===== %d stalled frames, %.0f ms beyond the threshold (cumulative)\n", hitch_stalls, hitch_ms);
+    for (int g = 0; g < 6; g++) {
+        int ntab = 0, total = 0;
+        for (int i = 0; i < n; i++) {
+            if (hs[i].thread != g) continue;
+            total++;
+            const char *seen[HS_DEPTH]; int nseen = 0;
+            for (int k = 0; k < hs[i].n; k++) {
+                Dl_info d; const char *nm = dladdr(hs[i].pc[k], &d) && d.dli_sname ? d.dli_sname : "?";
+                int dup = 0; for (int q = 0; q < nseen; q++) if (seen[q] == nm) dup = 1;
+                if (k && dup) continue;
+                if (nseen < HS_DEPTH) seen[nseen++] = nm;
+                int t = 0; while (t < ntab && tab[t].name != nm) t++;
+                if (t == ntab) { if (ntab == 8192) continue; tab[ntab].name = nm; tab[ntab].self = tab[ntab].incl = 0; ntab++; }
+                if (k == 0) tab[t].self++;
+                tab[t].incl++;
+            }
+        }
+        if (!total) continue;
+        qsort(tab, (size_t)ntab, sizeof *tab, hitch_cmp_self);
+        fprintf(stderr, "[hitch] %s (%d samples) self:", gname[g], total);
+        for (int i = 0; i < ntab && i < 14 && tab[i].self * 100 >= total; i++) fprintf(stderr, " %.60s=%d", tab[i].name, tab[i].self);
+        fprintf(stderr, "\n");
+        qsort(tab, (size_t)ntab, sizeof *tab, hitch_cmp_incl);
+        fprintf(stderr, "[hitch] %s incl:", gname[g]);
+        for (int i = 0, shown = 0; i < ntab && shown < 22 && tab[i].incl * 100 >= total * 2; i++) {
+            const char *nm = tab[i].name;
+            if (nm[0] == 'F' && nm[1] == '_') continue;                      // guest functions: see "self"
+            if (!strcmp(nm, "thread_start") || !strcmp(nm, "_pthread_start") || !strcmp(nm, "thread_main") || !strcmp(nm, "guest_call") ||
+                !strcmp(nm, "game_main") || !strcmp(nm, "game_thread") || !strcmp(nm, "call_ind_slow") || !strcmp(nm, "trampoline")) continue;
+            fprintf(stderr, " %.60s=%d", nm, tab[i].incl); shown++;
+        }
+        fprintf(stderr, "\n");
+    }
+    pthread_mutex_unlock(&mu);
+}
+static void *hitch_main(void *arg) {
+    double thr = atof(getenv("RT_HITCH_TRACE")); if (thr <= 0) thr = 40;
+    uint64_t stalled = 0, last_report = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    for (;;) {
+        usleep(1000);
+        uint64_t last = rt_last_present_ns, now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (last && (double)(now - last) / 1e6 >= thr && (double)(now - last) / 1e9 < 20) {
+            if (stalled != last) { stalled = last; hitch_stalls++; }
+            hitch_ms += 1;
+            for (int i = 0; i < n_hitch_threads; i++) {
+                if (i && !hitch_sampled[i]) continue;
+                pthread_kill(hitch_threads[i], SIGUSR2);
+            }
+            if (!hitch_host[0]) hitch_find_host_threads();
+            for (int k = 0; k < 3; k++) if (hitch_host[k]) pthread_kill(hitch_host[k], SIGUSR2);
+            for (int k = 0; k < n_hitch_other; k++) pthread_kill(hitch_other[k], SIGUSR2);
+        }
+        if (now - last_report > 20000000000ull) { last_report = now; hitch_report(); }
+    }
+    return NULL;
+}
+void rt_thread_attach(RtThread *t) {
+    pthread_setspecific(thread_key, t);
+    if (getenv("RT_HITCH_TRACE")) {
+        int i = n_hitch_threads++;
+        if (i < 128) { hitch_threads[i] = pthread_self(); hitch_tids[i] = t->tid; } else n_hitch_threads = 128;
+        if (i == 0) {
+            hs = calloc(HS_MAX, sizeof *hs);
+            struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = hitch_handler; sa.sa_flags = SA_RESTART;
+            sigaction(SIGUSR2, &sa, NULL);
+            atexit(hitch_report);
+            pthread_t th; pthread_create(&th, NULL, hitch_main, NULL);
+        }
+    }
+}
 
 uint32_t guest_call(CPU *c, uint32_t addr, int nargs, const uint32_t *args) {
     uint32_t esp0 = c->esp;
@@ -438,13 +710,52 @@ uint32_t guest_call(CPU *c, uint32_t addr, int nargs, const uint32_t *args) {
 }
 
 // ---------------- crash reporting ----------------
+// Which guest instruction faulted: atos maps the host pc to a line of the generated C (debug builds), and every
+// translated line ends with the x86 address it came from (/*@addr*/). RT_ATOS=0 skips this.
+#include <mach-o/dyld.h>
+#include <sys/ucontext.h>
+static void crash_guest_pc(void *uc) {
+    if (!uc || (getenv("RT_ATOS") && !strcmp(getenv("RT_ATOS"), "0"))) return;
+    uintptr_t pc = (uintptr_t)((ucontext_t *)uc)->uc_mcontext->__ss.__pc;
+    char exe[1024]; uint32_t n = sizeof exe; if (_NSGetExecutablePath(exe, &n)) return;
+    char cmd[1400], out[512] = "";
+    snprintf(cmd, sizeof cmd, "atos -o '%s' -arch arm64 0x%lx 2>/dev/null", exe, (unsigned long)(pc - (uintptr_t)_dyld_get_image_vmaddr_slide(0)));
+    FILE *f = popen(cmd, "r"); if (!f) return;
+    if (!fgets(out, sizeof out, f)) out[0] = 0;
+    pclose(f);
+    out[strcspn(out, "\n")] = 0;
+    fprintf(stderr, "[rt]   host pc: %s\n", out);
+    char *lp = strrchr(out, '('), *colon = lp ? strrchr(lp, ':') : NULL;   // "... (code_0096.c:1234)"
+    if (!lp || !colon) return;
+    *colon = 0; int line = atoi(colon + 1);
+    char path[1200], *slash = strrchr(exe, '/'); if (slash) *slash = 0;
+    snprintf(path, sizeof path, "%s/../gen/%s", exe, lp + 1);   // dev build: build/<binary>, sources in gen/
+    unsigned fa = 0; const char *fn = strstr(out, "F_");      // code of a recompiled DLL: modgen/<dll>/
+    if (fn && sscanf(fn + 2, "%x", &fa) == 1) {
+        const RtModule *md = mod_containing(fa);
+        if (md) {
+            char cn[64]; size_t k = 0;   // the module's folder: its file name, lower case, without ".dll"
+            for (const char *q = md->name; *q && *q != '.' && k < sizeof cn - 1; q++) cn[k++] = isalnum((unsigned char)*q) ? (char)tolower((unsigned char)*q) : '_';
+            cn[k] = 0;
+            snprintf(path, sizeof path, "%s/../modgen/%s/%s", exe, cn, lp + 1);
+        }
+    }
+    FILE *g = fopen(path, "r"); if (!g) return;
+    static char buf[4096]; char tag[32] = ""; int k = 0;
+    while (fgets(buf, sizeof buf, g) && ++k <= line) {   // the last tag at or before the line
+        char *t = strstr(buf, "/*@");
+        if (t) { char *e = strstr(t, "*/"); if (e && e - t - 3 < 30) { memcpy(tag, t + 3, (size_t)(e - t - 3)); tag[e - t - 3] = 0; } }
+    }
+    fclose(g);
+    if (tag[0]) fprintf(stderr, "[rt]   faulting guest instruction: 0x%s\n", tag);
+}
 static void crash_handler(int sig, siginfo_t *si, void *uc) {
-    (void)uc;
     uintptr_t fa = (uintptr_t)si->si_addr;
     CPU *c = rt_cpu();
     fprintf(stderr, "\n[rt] signal %d at host address %p", sig, si->si_addr);
     if (fa >= GUEST_BASE && fa < GUEST_BASE + (1ull << 32)) fprintf(stderr, " (guest 0x%x)", (uint32_t)(fa - GUEST_BASE));
     fprintf(stderr, "\n");
+    crash_guest_pc(uc);
     if (c) guest_backtrace(c);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
     signal(sig, SIG_DFL);
@@ -483,6 +794,8 @@ static void load_image(const char *path) {
         if (n && pread(fd, G2H(s->va), n, s->foff) != (ssize_t)n) rt_fatal("short read of section %s", s->name);
     }
     close(fd);
+    gvm_reserve(gimage_base, gimage_base + gimage_size);   // keep stacks and heap blocks off the image
+    rt_tls_init();
 }
 
 static void process_init(void) {
@@ -540,10 +853,15 @@ void rt_init(const char *image_path) {
     struct sigaction sa = {0};
     sa.sa_sigaction = crash_handler; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGFPE, &sa, NULL);
+    // the working directory is the exe's folder, as when Windows starts a game: relative paths ("..\\..\\FoxGame",
+    // "*.*") must resolve inside the game, never in whatever folder the binary was started from
+    if (rt_game_dir[0] && chdir(rt_game_dir)) rt_log("[rt] can't enter the game folder %s", rt_game_dir);
     load_image(image_path);
+    for (int i = 0; rt_modules[i]; i++) load_module(rt_modules[i]);   // before anything allocates guest memory
     build_dispatch();
     process_init();
     rt_bind_imports();
+    bind_modules();
 }
 
 void rt_cocoa_run(void (*fn)(void));
@@ -553,6 +871,7 @@ static void game_main(void) {
     RtThread *t = rt_thread_new(0x400000);   // 4 MiB main stack (the exe's SizeOfStackReserve is 1 MiB; be generous)
     rt_thread_attach(t);
     CPU *c = t->cpu;
+    attach_modules(c);
     if (rt_verbose) rt_log("[rt] entering guest entry point 0x%x", gentry);
     guest_call(c, gentry, 0, NULL);
     rt_log("[rt] guest entry point returned 0x%x", c->eax);

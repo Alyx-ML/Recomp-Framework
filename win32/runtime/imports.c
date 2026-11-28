@@ -5,9 +5,11 @@
 #include <ctype.h>
 #include <strings.h>
 
+void rt_bind_crt_data(void);   // crt.c: MSVCR data exports (_acmdln, _commode, _fmode)
 void rt_bind_imports(void) {
     for (int i = 0; i < ngimports; i++)
         wr32(gimports[i].slot, rt_host_fn(gimports[i].fn, gimports[i].name));
+    rt_bind_crt_data();
 }
 
 // extra exports that the game only reaches through GetProcAddress (registered by the API modules)
@@ -92,6 +94,34 @@ static void ansi_to_utf8(const char *in, char *out, size_t n) {
 }
 // The game opens files relative to its folder (nativePC\...), and its saves through SHGetFolderPath; drive
 // letters map to the game folder (C:\ -> /) only for absolute paths the game built from GetCurrentDirectory.
+// Deleting or renaming files is only allowed under the game's content folder (<install>/FoxGame), the save folder (rt_data_dir) and the temp folder: a Windows path the runtime maps
+// somewhere unexpected must never cost the user files elsewhere. Refusals and deletions are logged.
+#include <limits.h>
+static int under(const char *path, const char *root) {
+    char r[PATH_MAX]; if (!root || !root[0] || !realpath(root, r)) return 0;
+    size_t n = strlen(r); return !strncmp(path, r, n) && (path[n] == '/' || path[n] == 0);
+}
+int rt_may_modify(const char *host, const char *what) {
+    char dir[PATH_MAX], p[PATH_MAX], game_root[1200];
+    snprintf(dir, sizeof dir, "%s", host);
+    char *slash = strrchr(dir, '/');
+    const char *leaf = slash ? slash + 1 : dir;
+    if (slash) *slash = 0; else snprintf(dir, sizeof dir, ".");
+    if (!realpath(dir[0] ? dir : "/", p)) return 1;   // a parent that does not exist: nothing there to lose
+    size_t k = strlen(p); snprintf(p + k, sizeof p - k, "/%s", leaf);
+    // game_root is the game's content folder (<install>/<Game>, e.g. FoxGame: logs, config, caches), never
+    // Binaries/, which holds the exe and DLLs the port needs; RT_FILE_DRYRUN=1 refuses every delete for tracing
+    const char *gname = rt_game.exe ? rt_game.exe : "";
+    char gn[64]; size_t gk = 0; for (; gname[gk] && gname[gk] != '-' && gname[gk] != '.' && gk + 1 < sizeof gn; gk++) gn[gk] = gname[gk]; gn[gk] = 0;
+    snprintf(game_root, sizeof game_root, "%s/../../%s", rt_game_dir, gn);
+    if (getenv("RT_FILE_DRYRUN")) { rt_log("[file] DRYRUN refused %s %s", what, p); return 0; }
+    if ((gn[0] && under(p, game_root)) || under(p, rt_data_dir) || under(p, "/tmp") || under(p, "/private/tmp") || under(p, getenv("TMPDIR"))) {
+        rt_log("[file] %s %s", what, p); return 1;
+    }
+    rt_log("[file] REFUSED %s %s (outside the game, save and temp folders)", what, p);
+    return 0;
+}
+
 const char *rt_host_path(const char *win, char *out, size_t n) {
     char tmp[1024]; size_t k = 0;
     const char *s = win;
@@ -99,7 +129,21 @@ const char *rt_host_path(const char *win, char *out, size_t n) {
         size_t gl = strlen(rt_game.win_dir), dl = strlen(rt_game.docs_dir);
         if (!strncasecmp(s, rt_game.win_dir, gl)) { snprintf(tmp, sizeof tmp, "%s%s", rt_game_dir, s + gl); s = NULL; }
         else if (!strncasecmp(s, rt_game.docs_dir, dl)) { snprintf(tmp, sizeof tmp, "%s%s", rt_data_dir, s + dl); s = NULL; }
-        else s += 2;
+        else {
+            // a folder above the exe's (the install root when the exe lives in Binaries\Win32): each level up in
+            // win_dir is one "/.." from rt_game_dir, so C:\...\Game\Content resolves next to the real Binaries
+            char up[64] = ""; size_t wl = gl;
+            for (int lvl = 0; lvl < 4 && s; lvl++) {
+                while (wl > 3 && rt_game.win_dir[wl - 1] != '\\' && rt_game.win_dir[wl - 1] != '/') wl--;
+                if (wl <= 3) break;
+                wl--;   // drop the separator: win_dir[0..wl) is the parent folder
+                strlcat(up, "/..", sizeof up);
+                if (!strncasecmp(s, rt_game.win_dir, wl) && (s[wl] == '\\' || s[wl] == '/' || !s[wl])) {
+                    snprintf(tmp, sizeof tmp, "%s%s%s", rt_game_dir, up, s + wl); s = NULL;
+                }
+            }
+            if (s) s += 2;
+        }
     }
     if (s) { for (; *s && k + 1 < sizeof tmp; s++) tmp[k++] = *s; tmp[k] = 0; }
     for (char *p = tmp; *p; p++) if (*p == '\\') *p = '/';

@@ -161,3 +161,10 @@ void missing_func(CPU *c, uint32_t target, uint32_t from);
 void cpu_cpuid(CPU *c);
 void cpu_int(CPU *c, uint32_t addr, int n);
 void unimpl_import(CPU *c, const char *name);
+
+// C++ try/catch: one RtEh per active call of a function with catch blocks (generated wrapper, recomp_w32.py gen());
+// _CxxThrowException (crt.c) finds the frame of the catching function by its guest stack position and longjmps
+// to it with the guest registers set and `cont` = where the function continues after the catch block.
+#include <setjmp.h>
+typedef struct RtEh { jmp_buf jb; struct RtEh *prev; uint32_t esp, cont; } RtEh;
+extern __thread RtEh *rt_eh_top;

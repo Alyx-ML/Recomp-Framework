@@ -32,6 +32,23 @@ void rt_dinput_key(uint8_t dik, int down) {
     pthread_mutex_unlock(&kmu);
 }
 
+// ---- mouse: buffered events (DIDEVICEOBJECTDATA with the DIMOUSESTATE offsets: X 0, Y 4, Z 8, buttons 12..);
+// Unreal Engine 3 reads the mouse only this way ----
+static KeyEv mq[1024]; static int mq_head, mq_tail;
+// RT_TRACE_KEYS=1 also logs mouse buttons (arriving and read by the game); a full queue is always logged
+static int trace_buttons(void) { static int v = -1; if (v < 0) v = getenv("RT_TRACE_KEYS") != NULL; return v; }
+static void mouse_ev(uint32_t ofs, uint32_t data) {
+    pthread_mutex_lock(&kmu);
+    int nt = (mq_tail + 1) & 1023;
+    if (nt != mq_head) { mq[mq_tail] = (KeyEv){(uint8_t)ofs, 0, data, kseq++}; mq_tail = nt; }
+    else { static int n; if (n++ < 20 || n % 1000 == 0) rt_log("[dinput] mouse queue full: event %u dropped (%d)", ofs, n); }
+    pthread_mutex_unlock(&kmu);
+    if (ofs >= 12 && trace_buttons()) rt_log("[dinput] mouse button %u %s", ofs - 12, data ? "down" : "up");
+}
+void rt_dinput_mouse_move(int dx, int dy) { if (dx) mouse_ev(0, (uint32_t)dx); if (dy) mouse_ev(4, (uint32_t)dy); }
+void rt_dinput_mouse_wheel(int dz) { if (dz) mouse_ev(8, (uint32_t)dz); }
+void rt_dinput_mouse_button(int b, int down) { if (b >= 0 && b < 8) mouse_ev(12u + (uint32_t)b, down ? 0x80 : 0); }
+
 typedef struct {
     ComObj base;
     int kind;            // 1 keyboard, 2 mouse
@@ -91,6 +108,25 @@ static uint32_t dev_GetDeviceData(CPU *c, ComObj *s, const ComMethod *m) {
     uint32_t sz = M(1), out = M(2), io = M(3), flags = M(4);
     if (!io) return DIERR_INVALIDPARAM;
     uint32_t want = rd32(io), got = 0;
+    if (d->kind == 2) {   // mouse: {offset, data, timestamp, sequence[, app data]}
+        pthread_mutex_lock(&kmu);
+        int h = mq_head;
+        while (h != mq_tail && got < want) {
+            if (out) {
+                uint32_t e = out + got * sz;
+                wr32(e, mq[h].dik); wr32(e + 4, mq[h].time); wr32(e + 8, 0); wr32(e + 12, mq[h].seq);
+                if (mq[h].dik >= 12 && trace_buttons() && !(flags & 1)) rt_log("[dinput] game read button %u %s", mq[h].dik - 12, mq[h].time ? "down" : "up");
+                if (sz >= 20) wr32(e + 16, 0);
+            }
+            got++; h = (h + 1) & 1023;
+        }
+        if (!out && !(flags & 1) && trace_buttons())   // a flush: what it throws away
+            for (int i = mq_head; i != h; i = (i + 1) & 1023) if (mq[i].dik >= 12) rt_log("[dinput] game flushed button %u %s unread (from 0x%x)", mq[i].dik - 12, mq[i].time ? "down" : "up", rd32(c->esp));
+        if (!(flags & 1)) mq_head = h;
+        pthread_mutex_unlock(&kmu);
+        wr32(io, got);
+        return DI_OK;
+    }
     if (d->kind != 1) { wr32(io, 0); return DI_OK; }
     pthread_mutex_lock(&kmu);
     int h = kq_head;
@@ -150,6 +186,7 @@ static uint32_t di_CreateDevice(CPU *c, ComObj *s, const ComMethod *m) {
     if (!kind || !M(2)) { if (M(2)) wr32(M(2), 0); return DIERR_DEVICENOTREG; }
     DiDev *d = calloc(1, sizeof *d);
     d->kind = kind;
+    rt_log("[dinput8] %s device created", kind == 1 ? "keyboard" : "mouse");
     wr32(M(2), com_wrap(&d->base, &didev_cls));
     return DI_OK;
 }

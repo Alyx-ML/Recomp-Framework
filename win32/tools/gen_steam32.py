@@ -8,7 +8,10 @@ usage: gen_steam32.py steam_api.json [more.json...] out.h
   versions from their own SDK, which newer jsons may have dropped, e.g. SteamUtils010; and older ones lack newer
   versions whose slots moved, e.g. SteamFriends018 has no SetPersonaName)
   steam32_slots.h is built from Steamworks.NET's CodeGen/steam/steam_api.json (github.com/rlabrecque/Steamworks.NET)
-  at ea51b02 (2026, SDK with SteamFriends018) followed by 5289ecd (2025-03, SteamFriends017 / SteamUtils010 era)
+  at ea51b02 (2026, SDK with SteamFriends018) followed by 5289ecd (2025-03, SteamFriends017 / SteamUtils010 era),
+  then steam_api_sdk141.json: Steamworks SDK 1.41 (2017; SteamClient017, SteamUser019, SteamFriends015, SteamUtils009 --
+  Blacklight: Retribution's versions), from Steamworks.NET-CodeGen 8271761, converted from Valve's older flat
+  "methods" format with the version strings from that SDK's headers and "class/struct/enum" type prefixes removed
 
 Return kinds: v void, i eax, q edx:eax (64-bit integers), f st0 (float/double), S hidden return pointer (classes
 such as CSteamID / CGameID and structs over 8 bytes: MSVC passes the pointer as the first stack argument, the callee
@@ -54,7 +57,8 @@ def size_of(t, depth=0):
             ft = f["fieldtype"]
             m = re.search(r"\[(\d+)\]", ft)
             n = int(m.group(1)) if m else 1
-            total += size_of(re.sub(r"\s*\[\d+\]", "", ft), depth + 1) * n
+            fs = size_of(re.sub(r"\s*\[\d+\]", "", ft), depth + 1)
+            total += (fs if fs is not None else 4) * n   # an unknown field type (old SDK jsons): a 32-bit value
         return total
     return None
 

@@ -40,6 +40,7 @@ static inline uint32_t hg(const void *p) { return p ? H2G(p) : 0; }   // host po
 extern int rt_verbose;
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
+void rt_game_on_fatal(void) __attribute__((weak));   // optional, in the game project: called by rt_fatal before abort
 uint32_t guest_call(CPU *c, uint32_t addr, int nargs, const uint32_t *args);   // any convention: esp restored
 uint32_t rt_host_fn(gfn f, const char *name);   // native function -> guest-callable address (stdcall/cdecl as f does)
 uint32_t rt_host_fn_ctx(void (*f)(CPU *, uintptr_t), uintptr_t ctx, const char *name);   // same, with a context value
