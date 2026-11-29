@@ -32,7 +32,9 @@ TRANSLATE = $(PYTHON) $(W32)/tools/recomp_w32.py
 # CODE_PATCH: "address hex-bytes" lines written over the image before translating (code a DLL rewrites at run time;
 # RT_CODE_PATCHES=<file> records them)
 CODE_PATCH ?=
-TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH))
+# FUNCS: "address size" lines, function starts known exactly (a decompilation's function list), see recomp_w32.py --funcs
+FUNCS ?=
+TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH)) $(if $(FUNCS),--funcs $(FUNCS))
 
 # DLLs that ship with the game and are recompiled with it (their imports and exports bound at startup):
 #   MODULES    = Name.dll@0xBASE ...   in load order, dependencies first; each BASE far enough from the others for

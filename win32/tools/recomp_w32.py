@@ -13,9 +13,11 @@ codegen are carried over, with the i386 differences:
   - x87 compares set the status word (C.fsw) for the fnstsw ax / sahf / test ah idioms of 32-bit MSVC code.
 
 usage: recomp_w32.py ORIG.exe OUTDIR [--native FILE] [--patches FILE] [--probes FILE] [--only ADDR,...]
-       [--module NAME.dll --base HEX] [--via-iat DLL,DLL...] [--code-patch FILE]
+       [--module NAME.dll --base HEX] [--via-iat DLL,DLL...] [--code-patch FILE] [--funcs FILE]
   --code-patch FILE: lines "ADDR HEXBYTES" overwrite the image's bytes before translating: code a DLL rewrites at
   run time (the runtime's RT_CODE_PATCHES records such changes)
+  --funcs FILE: lines "ADDR SIZE": function starts known exactly (a decompilation's function list), added as strong
+  starts; a guessed start inside one of them becomes a weak start (an entry point that never ends the function)
   --patches FILE: lines "ADDR C code" replace the instruction at ADDR with C; "ADDR @call N_name" turns it into a
   call to the host native N_name (which reads ARG(i) and pops its own arguments, like an import shim)
                                      [--no-abi-trim] [--jobs N]
@@ -1297,6 +1299,7 @@ class Translator:
             return False
         starts = {pe.entry}
         starts |= {va for _, va in pe.exports.values() if pe.is_code(va)}   # a DLL's exported functions
+        starts |= {va for va in KNOWN if pe.is_code(va)}   # --funcs: exact function starts (a decompilation's list)
         # code pointers in data
         aligned = []   # 16-byte aligned code pointers that failed the boundary test: (table index, value)
         words = []
@@ -1439,6 +1442,13 @@ class Translator:
             more = table_runs()
             if not more: break
             work.extend(more)
+        if KNOWN:   # a guessed start inside a known function is only an extra entry: it never ends that function
+            import bisect
+            ks = sorted(KNOWN); demoted = 0
+            for v in starts - weak - KNOWN.keys():
+                i = bisect.bisect_right(ks, v) - 1
+                if i >= 0 and ks[i] < v < ks[i] + KNOWN[ks[i]]: weak.add(v); demoted += 1
+            print("--funcs: %d known starts, %d guessed starts inside them demoted to weak" % (len(KNOWN), demoted))
         self.funcs = sorted(starts)
         self.strong = starts - weak
         if TRACE_START: print('trace: 0x%x is %s' % (TRACE_START, 'not a start' if TRACE_START not in starts else 'weak' if TRACE_START in weak else 'strong'))
@@ -1449,6 +1459,7 @@ class Translator:
 TR = None
 TRACE_START = int(os.environ.get('RECOMP_TRACE_START', '0'), 16)   # debugging: report what makes this address a strong start
 NATIVE, PROBES, PATCHES = {}, {}, {}
+KNOWN = {}   # --funcs FILE: "ADDR SIZE" per line, function starts and sizes known exactly (e.g. from a decompilation)
 
 
 def _work(chunk):
@@ -1499,6 +1510,10 @@ def main():
         for line in open(opt("--probes")):
             line = line.strip()
             if line and not line.startswith("#"): a, code = line.split(None, 1); PROBES.setdefault(int(a, 16), []).append(code)
+    if opt("--funcs"):
+        for line in open(opt("--funcs")):
+            line = line.split("#")[0].split()
+            if line: KNOWN[int(line[0], 16)] = int(line[1], 0)
     if opt("--native"):
         for line in open(opt("--native")):
             line = line.split("#")[0].split()
