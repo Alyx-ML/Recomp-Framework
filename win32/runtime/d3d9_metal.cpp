@@ -637,10 +637,12 @@ struct Device : Obj<DefDevice9> {
                     Texture *x = b->GetType() == D3DRTYPE_CUBETEXTURE ? static_cast<CubeTexture *>(b)->t : static_cast<Texture *>(b);
                     t = x->tex; tf = &x->f;
                     // render scale: the scene (a scaled target) sampled by a draw into the back buffer is the game
-                    // putting it on screen: the MetalFX-upscaled copy instead (made once a frame)
+                    // putting it on screen: the MetalFX-upscaled copy instead (made once a frame). Only the frame's
+                    // first such texture is the scene; others the same draw composites (FNV's dialogue: the speaker's
+                    // own layer and a blur mask) are sampled as they are
                     if (x->scaled && stage == SM3_STAGE_PIXEL && rt[0] && (rt[0] == backbuf || rt[0] == msbuf)) {
-                        if (up_src != x->tex || up_frame != frames) { up_src = x->tex; up_frame = frames; up_out = upscale_scene(x); }
-                        if (up_out) t = up_out;
+                        if (up_frame != frames) { up_src = x->tex; up_frame = frames; up_out = upscale_scene(x); }
+                        if (up_out && up_src == x->tex) t = up_out;
                     }
                 }
                 const DWORD *s = ss[i];
