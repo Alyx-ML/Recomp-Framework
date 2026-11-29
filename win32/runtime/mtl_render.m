@@ -232,7 +232,7 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
     uint32_t hash = sm3_hash(tokens, ntokens);
     if (!active || mtlr_shader_info(hash)) return hash;
     char dir[1100], path[1200];
-    snprintf(dir, sizeof dir, "%s/shader_cache_v3", rt_data_dir); mkdir(dir, 0755);
+    snprintf(dir, sizeof dir, "%s/shader_cache_v4", rt_data_dir); mkdir(dir, 0755);
     int vs = (tokens[0] >> 16) == 0xFFFE;
     snprintf(path, sizeof path, "%s/%s_%08x", dir, vs ? "vs" : "ps", hash);
     Sm3ShaderInfo info; char *msl = NULL;
@@ -254,6 +254,11 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
         Sm3ShaderInfo disk = info; disk.function = NULL;
         [[NSData dataWithBytes:&disk length:sizeof disk] writeToFile:ip atomically:YES];
     }
+    {   // debugging: RT_MSL_DUMP=<dir>: every shader's MSL there as it's added
+        static const char *dd = (const char *)-1; if (dd == (const char *)-1) dd = getenv("RT_MSL_DUMP");
+        if (dd) { char dp[1200]; mkdir(dd, 0755); snprintf(dp, sizeof dp, "%s/%s.metal", dd, name);
+                  if (access(dp, F_OK)) [@(msl) writeToFile:@(dp) atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+    }
     NSString *nm = @(name), *src = @(msl);
     uint16_t ncf = count_consts(msl, vs);
     free(msl);
@@ -267,7 +272,7 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
         if (!dyn[i].function) { pending[nm] = @1; dyn_ncf[i] = ncf; dyn[i] = info; dyn[i].function = strdup(name); ndyn++; added = 1; }
     }
     pthread_mutex_unlock(&shader_mu);
-    // shader_cache_v3/shaders_*.metallib (sm3msl.mk: make shader-cache-lib) hold the cached shaders compiled offline (in
+    // shader_cache_v4/shaders_*.metallib (sm3msl.mk: make shader-cache-lib) hold the cached shaders compiled offline (in
     // batches: one library of 10000 shaders takes metallib hours to link): taken from there, a shader costs no Metal
     // compile at all. Claude Fable - 2026-11-28
     static NSMutableDictionary<NSString *, id<MTLLibrary>> *cache_libs; static dispatch_once_t cache_once;
@@ -1174,7 +1179,7 @@ void mtlr_prewarm(void) {
     rt_log("[mtl] building %d recorded pipelines in the background (%d skipped)", n, skipped);
 }
 
-// shaders seen in earlier runs (<data dir>/shaders): converted (or read from shader_cache_v3) and compiled now, on a
+// shaders seen in earlier runs (<data dir>/shaders): converted (or read from shader_cache_v4) and compiled now, on a
 // background thread, then the pipelines recorded by earlier runs are built from them. Claude Fable - 2026-11-28
 #include <dirent.h>
 // Shaders converted while the game ran that no cache library has yet (new materials, a new map) are compiled into
@@ -1183,7 +1188,7 @@ void mtlr_prewarm(void) {
 // (macOS caches that). RT_METAL_NO_AUTOCACHE=1 turns it off. Claude Fable - 2026-11-28
 static void cache_new_shaders(void) {
     if (getenv("RT_METAL_NO_AUTOCACHE")) return;
-    NSString *dir = [NSString stringWithFormat:@"%s/shader_cache_v3", rt_data_dir];
+    NSString *dir = [NSString stringWithFormat:@"%s/shader_cache_v4", rt_data_dir];
     NSMutableArray<NSString *> *missing = [NSMutableArray new];
     for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil]) {
         if (![f hasSuffix:@".metal"]) continue;

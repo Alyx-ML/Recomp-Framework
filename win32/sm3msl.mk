@@ -51,11 +51,11 @@ shaders: shaders-src
 	xcrun -sdk macosx metallib $(SHADER_OUT)/air/*.air -o $(SHADER_OUT)/shaders.metallib
 	@echo "$$(ls $(SHADER_OUT)/air | wc -l | tr -d ' ') shaders -> $(SHADER_OUT)/shaders.metallib"
 
-# shader-cache-lib: compile the shaders a game converted while running (<data dir>/shader_cache_v3/*.metal, from
-# mtlr_shader_add) into shader_cache_v3/shaders_*.metallib, which the runtime then uses instead of compiling Metal
+# shader-cache-lib: compile the shaders a game converted while running (<data dir>/shader_cache_v4/*.metal, from
+# mtlr_shader_add) into shader_cache_v4/shaders_*.metallib, which the runtime then uses instead of compiling Metal
 # source (needs Apple's Metal Toolchain: xcrun metal). Only new or changed shaders are recompiled. Linked in batches of
 # 250: metallib slows down badly with thousands of inputs (10000: hours). Claude Fable - 2026-11-28
-SHADER_CACHE ?= $(HOME)/Library/Application Support/$(APP_NAME)/shader_cache_v3
+SHADER_CACHE ?= $(HOME)/Library/Application Support/$(APP_NAME)/shader_cache_v4
 shader-cache-lib:
 	@cd "$(SHADER_CACHE)" && mkdir -p air && ls | sed -n 's/\.metal$$//p' > air/list.txt && \
 	    xargs -P $$(sysctl -n hw.ncpu) -I{} sh -c 'test air/{}.air -nt {}.metal || xcrun -sdk macosx metal -fpreserve-invariance -c {}.metal -o air/{}.air' < air/list.txt && \

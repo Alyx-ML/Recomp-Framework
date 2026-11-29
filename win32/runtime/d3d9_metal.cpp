@@ -1709,7 +1709,7 @@ HRESULT Query::GetDevice(IDirect3DDevice9 **out) { if (!out) return D3DERR_INVAL
 
 }   // namespace
 
-// shaders: none prebuilt (every shader is converted when the game creates it and cached in <data dir>/shader_cache_v3);
+// shaders: none prebuilt (every shader is converted when the game creates it and cached in <data dir>/shader_cache_v4);
 // the shader bytecode seen in earlier runs (<data dir>/shaders) is converted and compiled in the background at startup,
 // then the pipelines recorded by earlier runs are built (mtlr_prewarm), so a known scene draws without compiling
 extern "C" IDirect3D9 *d3d9_metal_create(UINT) {

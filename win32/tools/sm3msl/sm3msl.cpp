@@ -86,6 +86,10 @@ bool convert(const std::vector<uint32_t> &tokens, Info &info, std::string &msl, 
     if (!converter.convertShader(builder)) { err = "sm3 conversion failed"; return false; }
 
     ir::CompileOptions co = {};
+    // partial precision (_pp) runs at full precision: D3D9-era AMD and Nvidia cards ignored the hint (fp24/fp32), and
+    // shaders were written for that. As real 16-bit floats (max 65504) Fallout: New Vegas's point lights, which square
+    // a world-space distance, cut off hard about 256 units out; colors band too
+    co.min16Options.enableFloat16 = false;
     co.cseOptions.relocateDescriptorLoad = true;
     co.descriptorIndexing.optimizeDescriptorIndexing = true;
     ir::legalizeIr(builder, co);
