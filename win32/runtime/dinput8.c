@@ -32,6 +32,21 @@ void rt_dinput_key(uint8_t dik, int down) {
     pthread_mutex_unlock(&kmu);
 }
 int rt_dinput_key_down(int dik) { return dik >= 0 && dik < 256 && (dik_state[dik] & 0x80); }   // for game code (FNVX)
+// Script control of input (FNVX's TapKey/HoldKey/DisableKey): keys 0-255 are DIK scan codes, 256-263 mouse buttons.
+// Held keys read as down, a tap reads as down for the next two state reads (and queues a press and a release), a
+// disabled key reads as up and its events are dropped.
+static uint8_t key_hold[264], key_tap[264], key_off[264];
+void rt_dinput_key_control(int key, int what, int on) {   // what: 0 hold, 1 tap, 2 disable
+    if (key < 0 || key >= 264) return;
+    pthread_mutex_lock(&kmu);
+    if (what == 0) key_hold[key] = on ? 0x80 : 0;
+    else if (what == 1) {
+        key_tap[key] = 2;
+        if (key < 256) for (int d = 1; d >= 0; d--) { int nt = (kq_tail + 1) & 255; if (nt != kq_head) { kq[kq_tail] = (KeyEv){(uint8_t)key, (uint8_t)(d ? 0x80 : 0), 0, kseq++}; kq_tail = nt; } }
+    } else key_off[key] = on != 0;
+    pthread_mutex_unlock(&kmu);
+}
+int rt_dinput_key_disabled(int key) { return key >= 0 && key < 264 && key_off[key]; }
 
 // ---- mouse: buffered events (DIDEVICEOBJECTDATA with the DIMOUSESTATE offsets: X 0, Y 4, Z 8, buttons 12..);
 // Unreal Engine 3 reads the mouse only this way ----
@@ -108,7 +123,12 @@ static uint32_t dev_GetDeviceState(CPU *c, ComObj *s, const ComMethod *m) {
     memset(G2H(p), 0, n);
     if (d->kind == 1) {
         pthread_mutex_lock(&kmu);
-        memcpy(G2H(p), dik_state, n < 256 ? n : 256);
+        uint8_t *o = G2H(p);
+        for (uint32_t k = 0; k < n && k < 256; k++) {
+            uint8_t v = dik_state[k] | key_hold[k] | (key_tap[k] ? 0x80 : 0);
+            if (key_tap[k]) key_tap[k]--;
+            o[k] = key_off[k] ? 0 : v;
+        }
         pthread_mutex_unlock(&kmu);
     } else {
         // DIMOUSESTATE / DIMOUSESTATE2: relative axes since the last read, then buttons
@@ -116,9 +136,9 @@ static uint32_t dev_GetDeviceState(CPU *c, ComObj *s, const ComMethod *m) {
         int dy = __atomic_exchange_n(&rt_mouse_dy, 0, __ATOMIC_RELAXED);
         int dz = __atomic_exchange_n(&rt_mouse_dz, 0, __ATOMIC_RELAXED);
         if (n >= 12) { wr32(p, (uint32_t)dx); wr32(p + 4, (uint32_t)dy); wr32(p + 8, (uint32_t)dz); }
-        if (n >= 13) wr8(p + 12, rt_keys[1] ? 0x80 : 0);
-        if (n >= 14) wr8(p + 13, rt_keys[2] ? 0x80 : 0);
-        if (n >= 15) wr8(p + 14, rt_keys[4] ? 0x80 : 0);
+        if (n >= 13) wr8(p + 12, (rt_keys[1] || key_hold[256]) && !key_off[256] ? 0x80 : 0);
+        if (n >= 14) wr8(p + 13, (rt_keys[2] || key_hold[257]) && !key_off[257] ? 0x80 : 0);
+        if (n >= 15) wr8(p + 14, (rt_keys[4] || key_hold[258]) && !key_off[258] ? 0x80 : 0);
     }
     return DI_OK;
 }
@@ -151,6 +171,7 @@ static uint32_t dev_GetDeviceData(CPU *c, ComObj *s, const ComMethod *m) {
     pthread_mutex_lock(&kmu);
     int h = kq_head;
     while (h != kq_tail && got < want) {
+        if (key_off[kq[h].dik]) { h = (h + 1) & 255; continue; }   // a disabled key: never seen
         if (out) {
             uint32_t e = out + got * sz;
             wr32(e, kq[h].dik); wr32(e + 4, kq[h].down); wr32(e + 8, kq[h].time); wr32(e + 12, kq[h].seq);
