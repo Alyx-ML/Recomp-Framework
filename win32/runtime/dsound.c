@@ -39,7 +39,7 @@ static struct { float pos[3], front[3], top[3], rolloff, distance; } L = {{0, 0,
 typedef struct { ComObj base; uint32_t speaker_config; } Device;
 
 static pthread_mutex_t dmu = PTHREAD_MUTEX_INITIALIZER;
-static Buffer *bufs[2048]; static int nbufs;
+static Buffer **bufs; static int nbufs, cap_bufs;   // live buffers (grows: FNV keeps thousands)
 static AudioComponentInstance unit; static int unit_started;
 
 static inline float sample(const Buffer *b, uint64_t frame, uint32_t ch) {
@@ -117,12 +117,26 @@ static void start_output(void) {
     if (AudioUnitInitialize(unit) != noErr || AudioOutputUnitStart(unit) != noErr) rt_log("[dsound] can't start the audio output");
 }
 
+static void add_buffer(Buffer *b) {   // under dmu
+    if (nbufs == cap_bufs) {
+        int n = cap_bufs ? cap_bufs * 2 : 1024;
+        Buffer **p = realloc(bufs, sizeof *p * (size_t)n);
+        if (!p) { rt_log("[dsound] out of memory for the buffer list (%d live): a buffer won't play", nbufs); return; }
+        bufs = p; cap_bufs = n;
+    }
+    bufs[nbufs++] = b;
+}
 // ---------------- IDirectSoundBuffer8 ----------------
 #define B ((Buffer *)s)
-// RT_DSOUND_TRACE=1: buffer calls of stereo (music / video) buffers, the first few hundred
-static int dtrace(const Buffer *b) {
-    static int on = -1, n; if (on < 0) on = getenv("RT_DSOUND_TRACE") != NULL;
-    return on && b->channels >= 2 && n++ < 400;
+// RT_DSOUND_TRACE=1: buffer calls of stereo (music / video) buffers, the first few hundred; =all: every buffer's
+static int dtrace_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("RT_DSOUND_TRACE"); on = !e ? 0 : !strcmp(e, "all") ? 2 : 1; } return on; }
+static int dtrace(const Buffer *b) {   // lock, stop and the like (=all: every buffer's, volume changes left out)
+    static int n; int on = dtrace_on();
+    return on && (on == 2 || b->channels >= 2) && n++ < (on == 2 ? 20000 : 400);
+}
+static int ptrace(const Buffer *b) {
+    static int n; int on = dtrace_on();
+    return on && (on == 2 || b->channels >= 2) && n++ < 20000;
 }
 static int set_format(Buffer *b, uint32_t fmt) {   // WAVEFORMATEX (18 bytes + cbSize) or the 16-byte PCMWAVEFORMAT part
     uint32_t tag = rd16(fmt), ch = rd16(fmt + 2), rate = rd32(fmt + 4), align = rd16(fmt + 12), bits = rd16(fmt + 14);
@@ -256,6 +270,7 @@ static uint32_t b_GetVolume(CPU *c, ComObj *s, const ComMethod *m) { if (M(1)) w
 static uint32_t b_GetPan(CPU *c, ComObj *s, const ComMethod *m) { if (M(1)) wr32(M(1), (uint32_t)B->pan); return DS_OK; }
 static uint32_t b_GetFrequency(CPU *c, ComObj *s, const ComMethod *m) { if (M(1)) wr32(M(1), B->freq ? B->freq : B->rate); return DS_OK; }
 static uint32_t b_GetStatus(CPU *c, ComObj *s, const ComMethod *m) {
+    { static int n; if (dtrace_on() == 2 && n++ < 3000) rt_log("[dsound] %p GetStatus -> %s", (void *)B, B->playing ? "playing" : "stopped"); }
     if (M(1)) wr32(M(1), B->playing ? DSBSTATUS_PLAYING | (B->looping ? DSBSTATUS_LOOPING : 0) : 0);
     return DS_OK;
 }
@@ -298,7 +313,8 @@ static uint32_t b_Lock(CPU *c, ComObj *s, const ComMethod *m) {
 static uint32_t b_Play(CPU *c, ComObj *s, const ComMethod *m) {   // (reserved, priority, flags)
     if (B->primary) return DS_OK;
     pthread_mutex_lock(&dmu); B->looping = (M(3) & DSBPLAY_LOOPING) != 0; B->playing = 1; pthread_mutex_unlock(&dmu);
-    if (dtrace(B)) rt_log("[dsound] %p Play flags 0x%x (volume %d, pan %d, freq %u)", (void *)B, M(3), B->volume, B->pan, B->freq);
+    if (ptrace(B)) rt_log("[dsound] %p Play flags 0x%x (volume %d, pan %d, freq %u, %u ch %u Hz%s, %d live)", (void *)B, M(3), B->volume, B->pan, B->freq,
+                          B->channels, B->rate, B->is3d ? ", 3D" : "", nbufs);
     start_output();
     return DS_OK;
 }
@@ -313,7 +329,7 @@ static uint32_t b_SetFormat(CPU *c, ComObj *s, const ComMethod *m) {   // the pr
 }
 static uint32_t b_SetVolume(CPU *c, ComObj *s, const ComMethod *m) {
     int32_t v = (int32_t)M(1); if (v > 0) v = 0; if (v < -10000) v = -10000;
-    if (dtrace(B)) rt_log("[dsound] %p SetVolume %d", (void *)B, (int32_t)M(1));
+    if (dtrace_on() == 1 && dtrace(B)) rt_log("[dsound] %p SetVolume %d", (void *)B, (int32_t)M(1));
     B->volume = v; B->gain = v <= -10000 ? 0 : powf(10.0f, (float)v / 2000.0f);
     return DS_OK;
 }
@@ -324,6 +340,7 @@ static uint32_t b_Stop(CPU *c, ComObj *s, const ComMethod *m) {
     pthread_mutex_lock(&dmu); B->playing = 0; pthread_mutex_unlock(&dmu); return DS_OK;
 }
 static void buffer_destroy(ComObj *s) {
+    if (dtrace(B)) rt_log("[dsound] %p released%s", (void *)B, B->playing ? " while playing" : "");
     pthread_mutex_lock(&dmu);
     B->dead = 1; B->playing = 0;
     for (int i = 0; i < nbufs; i++) if (bufs[i] == B) { bufs[i] = bufs[--nbufs]; break; }
@@ -359,16 +376,23 @@ static uint32_t d_CreateSoundBuffer(CPU *c, ComObj *s, const ComMethod *m) {
         uint8_t f[18] = {1, 0, 2, 0}; uint32_t r = OUT_RATE, avg = OUT_RATE * 4; memcpy(f + 4, &r, 4); memcpy(f + 8, &avg, 4); f[12] = 4; f[14] = 16;
         memcpy(b->fmt, f, 18);
     } else {
-        if (!fmt || !bytes || !set_format(b, fmt)) { free(b); wr32(M(2), 0); return DSERR_INVALIDPARAM; }
-        b->bytes = bytes - bytes % b->block_align;
-        b->mem = gmalloc(b->bytes);
+        if (!fmt || !bytes || !set_format(b, fmt)) {
+            static int n; if (n++ < 20) rt_log("[dsound] CreateSoundBuffer refused: %u bytes, format tag 0x%x, %u ch %u Hz %u bits (flags 0x%x)", bytes,
+                                               fmt ? rd16(fmt) : 0, fmt ? rd16(fmt + 2) : 0, fmt ? rd32(fmt + 4) : 0, fmt ? rd16(fmt + 14) : 0, flags);
+            free(b); wr32(M(2), 0); return DSERR_INVALIDPARAM;
+        }
+        // the size asked for, even when it isn't whole sample frames (Fallout: New Vegas sizes buffers from WAV data
+        // chunks, some an odd number of bytes, and locks all of it: a smaller buffer refuses that lock and the game
+        // drops the sound); the mixer plays whole frames only
+        b->bytes = bytes;
+        b->mem = gmalloc(bytes + b->block_align);
         if (!b->mem) { free(b); wr32(M(2), 0); return 0x8007000Eu; }
         memset(G2H(b->mem), b->bits == 8 ? 0x80 : 0, b->bytes);
     }
     wr32(M(2), com_wrap(&b->base, &buffer_cls));
-    pthread_mutex_lock(&dmu); if (nbufs < 2048) bufs[nbufs++] = b; pthread_mutex_unlock(&dmu);
+    pthread_mutex_lock(&dmu); add_buffer(b); pthread_mutex_unlock(&dmu);
     if (b->primary) rt_log("[dsound] primary buffer");
-    else rt_log("[dsound] buffer: %u bytes, %u ch %u Hz %u bits%s (flags 0x%x)", b->bytes, b->channels, b->rate, b->bits, b->is_float ? " float" : "", flags);
+    else rt_log("[dsound] buffer %p: %u bytes, %u ch %u Hz %u bits%s (flags 0x%x)", (void *)b, b->bytes, b->channels, b->rate, b->bits, b->is_float ? " float" : "", flags);
     return DS_OK;
 }
 // DuplicateSoundBuffer(source, **out): a new buffer (its own cursor, volume, 3D state) playing the source's memory
@@ -385,7 +409,7 @@ static uint32_t d_DuplicateSoundBuffer(CPU *c, ComObj *s, const ComMethod *m) {
     b->volume = src->volume; b->gain = src->gain; b->pan = src->pan; b->freq = src->freq;
     b->is3d = src->is3d; b->min_d = src->min_d; b->max_d = src->max_d; b->mode3 = src->mode3; memcpy(b->pos3, src->pos3, 12);
     wr32(M(2), com_wrap(&b->base, &buffer_cls));
-    pthread_mutex_lock(&dmu); if (nbufs < 2048) bufs[nbufs++] = b; pthread_mutex_unlock(&dmu);
+    pthread_mutex_lock(&dmu); add_buffer(b); pthread_mutex_unlock(&dmu);
     return DS_OK;
 }
 static uint32_t d_GetCaps(CPU *c, ComObj *s, const ComMethod *m) {   // DSCAPS (96 bytes; dwSize kept)

@@ -89,6 +89,8 @@ SHIM(winmm_mmioOpenA, 3) {   // (file name, MMIOINFO * (IOProc, buffer size), fl
     int ok;
     if (rd32(info + 8)) ok = io(c, m, MMIOM_OPEN, ARG(0), 0) == 0;
     else { char p[1024]; rt_host_path(STR(0), p, sizeof p); m->fd = open(p, O_RDONLY); ok = m->fd >= 0; }
+    { static int tr = -1; if (tr < 0) { const char *e = getenv("RT_DSOUND_TRACE"); tr = e && !strcmp(e, "all"); }
+      if (tr || !ok) { static int n; if (n++ < 2000) rt_log("[mmio] open %s%s", ARG(0) ? (const char *)STR(0) : "(null)", ok ? "" : ": failed"); } }
     if (!ok) { if (user) wr16(user + 12, MMIOERR_CANNOTOPEN); m->used = 0; gfree(info); return 0; }
     if ((flags & MMIO_ALLOCBUF) || (user && rd32(user + 24))) {   // a buffer: the caller's, or allocated (default 8 KiB)
         uint32_t n = rd32(info + 20) ? rd32(info + 20) : 8192, buf = rd32(info + 24) ? rd32(info + 24) : gmalloc(n);
