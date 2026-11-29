@@ -968,6 +968,33 @@ struct Device : Obj<DefDevice9> {
         else mtlr_copy(a->tex, s4, b->tex, d4, filter != D3DTEXF_POINT);
         return S_OK;
     }
+    // an offscreen plain surface: a one-level texture's surface, so it locks like one (the surface holds the texture's
+    // reference: its Release releases the texture). Fallout: New Vegas reads render targets back through these
+    // (GetRenderTargetData) when the player takes control in Doc Mitchell's house.
+    HRESULT STDMETHODCALLTYPE CreateOffscreenPlainSurface(UINT w, UINT h, D3DFORMAT f, D3DPOOL pool, IDirect3DSurface9 **out, HANDLE *) override {
+        if (!out || !w || !h) return D3DERR_INVALIDCALL;
+        Texture *t; HRESULT hr = make_texture(w, h, 1, 0, f, false, &t, pool);
+        if (FAILED(hr)) { char b[8]; rt_log("[d3dm] CreateOffscreenPlainSurface %ux%u %s failed", w, h, fmt_name(f, b)); return hr; }
+        *out = t->surface(0, 0);
+        static int n; if (n++ < 3) { char b[8]; rt_log("[d3dm] offscreen plain surface %ux%u %s", w, h, fmt_name(f, b)); }
+        return S_OK;
+    }
+    // GetRenderTargetData: a render target's contents into a surface the CPU locks (copied on the GPU; the lock then
+    // reads the level back)
+    HRESULT STDMETHODCALLTYPE GetRenderTargetData(IDirect3DSurface9 *src, IDirect3DSurface9 *dst) override {
+        Surface *a = static_cast<Surface *>(src), *b = static_cast<Surface *>(dst);
+        if (!a || !b || !a->tex || !b->tex) return D3DERR_INVALIDCALL;
+        int s4[4] = {0, 0, (int)a->w, (int)a->h}, d4[4] = {0, 0, (int)b->w, (int)b->h};
+        if (a->samples > 1) mtlr_resolve(a->tex, s4, b->tex, d4);
+        else mtlr_copy(a->tex, s4, b->tex, d4, false);
+        if (b->owner) {
+            uint32_t sk = b->level + b->face * b->owner->levels;
+            if (sk < b->owner->written.size()) b->owner->written[sk] = 1;
+            if (sk < b->owner->shadow.size()) b->owner->shadow[sk].clear();   // the CPU copy is stale now
+        }
+        static int n; if (n++ < 3) rt_log("[d3dm] GetRenderTargetData %ux%u -> %ux%u", a->w, a->h, b->w, b->h);
+        return S_OK;
+    }
     template <class B> HRESULT make_buffer(B *b, UINT len, DWORD usage, D3DPOOL pool) {
         b->dev = this; b->size = len ? len : 1; b->usage = usage; b->pool = pool;
         b->addr = gmalloc(b->alloc_size());
