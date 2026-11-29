@@ -27,6 +27,7 @@ struct Graph {
     void *player;            // AVAudioPlayer, retained (CFBridgingRetain)
     int running, complete, reported;
     int32_t volume;          // IBasicAudio: 1/100 dB, -10000..0
+    int refs;                // the graph's reference count (all its interfaces)
 };
 static AVAudioPlayer *P(Graph *g) { return (__bridge AVAudioPlayer *)g->player; }
 static Graph *G(ComObj *self) { return ((DsIface *)self)->g; }
@@ -47,9 +48,20 @@ static uint32_t DS_QI(CPU *c, ComObj *self, const ComMethod *m) {
     wr32(out, iface(G(self), which));
     return 0;
 }
-// the graph lives as long as the game; its interfaces' reference counts are kept but never free it
-static uint32_t DS_AddRef(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)m; return (uint32_t)++self->refs; }
-static uint32_t DS_Release(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)m; return self->refs > 1 ? (uint32_t)--self->refs : 1; }
+// one reference count for the whole graph (every interface object shares it, as one COM object would): the last
+// Release stops the music and frees the player (Fallout: New Vegas ends a track by releasing its graph). The guest
+// interface objects stay allocated, a released graph's interfaces are never called again.
+static int dtr(void) { static int v = -1; if (v < 0) v = getenv("RT_DSHOW_TRACE") != NULL; return v; }
+static uint32_t DS_AddRef(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)m; return (uint32_t)++G(self)->refs; }
+static uint32_t DS_Release(CPU *c, ComObj *self, const ComMethod *m) {
+    (void)c; (void)m; Graph *g = G(self);
+    if (g->refs <= 0) return 0;
+    if (--g->refs > 0) return (uint32_t)g->refs;
+    if (dtr()) rt_log("[dshow] graph %p released: music stops", (void *)g);
+    if (g->player) { [P(g) stop]; CFRelease(g->player); g->player = NULL; }
+    g->running = 0;
+    return 0;
+}
 
 // IGraphBuilder::RenderFile(LPCWSTR file, LPCWSTR playlist)
 static uint32_t GB_RenderFile(CPU *c, ComObj *self, const ComMethod *m) {
@@ -109,8 +121,8 @@ static uint32_t GB_Render(CPU *c, ComObj *self, const ComMethod *m) {
 }
 // IMediaControl
 static uint32_t MC_Run(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)m; Graph *g = G(self); [P(g) play]; g->running = 1; return 0; }
-static uint32_t MC_Pause(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)m; Graph *g = G(self); [P(g) pause]; g->running = 0; return 0; }
-static uint32_t MC_Stop(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)m; Graph *g = G(self); [P(g) stop]; g->running = 0; return 0; }
+static uint32_t MC_Pause(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)m; Graph *g = G(self); [P(g) pause]; g->running = 0; if (dtr()) rt_log("[dshow] graph %p Pause", (void *)g); return 0; }
+static uint32_t MC_Stop(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)m; Graph *g = G(self); [P(g) stop]; g->running = 0; if (dtr()) rt_log("[dshow] graph %p Stop", (void *)g); return 0; }
 static uint32_t MC_GetState(CPU *c, ComObj *self, const ComMethod *m) {   // (timeout, OAFilterState *): 0 stopped, 1 paused, 2 running
     (void)m; Graph *g = G(self);
     if (M(2)) wr32(M(2), P(g).playing ? 2 : g->running ? 1 : 0);
@@ -133,7 +145,11 @@ static uint32_t ME_WaitForCompletion(CPU *c, ComObj *self, const ComMethod *m) {
     return g->complete ? 0 : 0x80040213u;   // VFW_E_TIMEOUT
 }
 // IBasicAudio
-static uint32_t BA_put_Volume(CPU *c, ComObj *self, const ComMethod *m) { (void)m; Graph *g = G(self); g->volume = (int32_t)M(1); P(g).volume = amp(g->volume); return 0; }
+static uint32_t BA_put_Volume(CPU *c, ComObj *self, const ComMethod *m) {
+    (void)m; Graph *g = G(self); g->volume = (int32_t)M(1); P(g).volume = amp(g->volume);
+    if (dtr()) rt_log("[dshow] graph %p volume %d", (void *)g, g->volume);
+    return 0;
+}
 static uint32_t BA_get_Volume(CPU *c, ComObj *self, const ComMethod *m) { (void)m; if (M(1)) wr32(M(1), (uint32_t)G(self)->volume); return 0; }
 static uint32_t BA_get_Balance(CPU *c, ComObj *self, const ComMethod *m) { (void)self; (void)m; if (M(1)) wr32(M(1), 0); return 0; }
 // IMediaSeeking: REFERENCE_TIME (100 ns)
@@ -197,7 +213,7 @@ static ComClass classes[I_COUNT] = {CLS("IGraphBuilder", graph_m), CLS("IMediaCo
 static uint32_t iface(Graph *g, int which) {
     DsIface *o = &g->ifaces[which];
     if (!g->have[which]) { o->g = g; com_wrap(&o->com, &classes[which]); g->have[which] = 1; }
-    else o->com.refs++;
+    g->refs++;
     return o->com.guest;
 }
 // CoCreateInstance(CLSID_FilterGraph) -> IGraphBuilder (misc.c)

@@ -897,7 +897,7 @@ static int dll_known(const char *n) {
     if (rt_module_find(n)) return 1;
     static const char *ok[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "ole32", "oleaut32", "winmm",
         "ws2_32", "wsock32", "dinput8", "xinput1_3", "xinput1_4", "xinput9_1_0", "d3d9", "d3dx9_43", "steam_api",
-        "imm32", "iphlpapi", "psapi", "dbghelp", "msvcr110", "msvcp110", "x3daudio1_7", "xapofx1_5", "wininet",
+        "dsound", "imm32", "iphlpapi", "psapi", "dbghelp", "msvcr110", "msvcp110", "x3daudio1_7", "xapofx1_5", "wininet",
         "dxgi", "d3d11", "opengl32", "physxloader", 0};   // the last four: delay-loaded, functions that fail politely (misc.c)
     char b[64]; snprintf(b, sizeof b, "%s", n);
     char *s = strrchr(b, '\\'); if (s) memmove(b, s + 1, strlen(s + 1) + 1);
@@ -1500,4 +1500,9 @@ SHIM(kernel32_SystemTimeToTzSpecificLocalTime, 3) {   // the host's local time z
     wr16(o, (uint16_t)(l.tm_year + 1900)); wr16(o + 2, (uint16_t)(l.tm_mon + 1)); wr16(o + 4, (uint16_t)l.tm_wday); wr16(o + 6, (uint16_t)l.tm_mday);
     wr16(o + 8, (uint16_t)l.tm_hour); wr16(o + 10, (uint16_t)l.tm_min); wr16(o + 12, (uint16_t)l.tm_sec); wr16(o + 14, rd16(ARG(1) + 14));
     return 1;
+}
+SHIM(kernel32_GetWindowsDirectoryA, 2) {   // (buffer, size): length without the terminator, or the size needed
+    const char *w = "C:\\Windows"; uint32_t n = (uint32_t)strlen(w);
+    if (!ARG(0) || ARG(1) <= n) return n + 1;
+    memcpy(G2H(ARG(0)), w, n + 1); return n;
 }
