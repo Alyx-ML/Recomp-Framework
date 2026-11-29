@@ -466,9 +466,9 @@ struct Device : Obj<DefDevice9> {
     bool taa = false; float jit_x = 0, jit_y = 0; MtlTex scene_depth = 0;
     int taa_sx = 1, taa_sy = 1, taa_mvjit = 1, taa_world_cam = 1;
     int force_af = -1;   // forced anisotropic filtering (RT_FORCE_AF; taa.cfg af=)
-    // added to temporal upscaling's mip bias (RT_TAA_MIPBIAS; taa.cfg mipbias=): -0.6 more, about -1 at 77%, looked
-    // sharpest without shimmer in FNV
-    float taa_mipbias = -0.6f;   // the jitter's sign as MetalFX is told it; motion vectors corrected for it (taa.cfg)
+    // added to temporal upscaling's mip bias (RT_TAA_MIPBIAS; taa.cfg mipbias=): -0.9 more, about -1.3 at 77%, chosen
+    // by eye in FNV
+    float taa_mipbias = -0.9f;   // the jitter's sign as MetalFX is told it; motion vectors corrected for it (taa.cfg)
     // a depth-only clear of the scene's depth mid-frame (a first-person pass drawn over the world): the world's depth
     // is copied first (world_depth), for motion vectors that see the world, not the cleared buffer
     MtlTex world_depth = 0; uint64_t world_depth_frame = ~0ull; uint32_t wd_w = 0, wd_h = 0, wd_fmt = 0;
