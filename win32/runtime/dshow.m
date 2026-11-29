@@ -68,6 +68,45 @@ static uint32_t GB_RenderFile(CPU *c, ComObj *self, const ComMethod *m) {
     rt_log("[dshow] RenderFile %s (%.1f s)", win, p.duration);
     return 0;
 }
+// IGraphBuilder::Render(IPin *out): the game supplies its own source filter (Fallout: New Vegas: an async reader over
+// its MP3, from a loose file or a BSA). The whole stream is pulled through the pin's IAsyncReader (Length, SyncRead)
+// and played from memory.
+static uint32_t vcall(CPU *c, uint32_t obj, int slot, int n, uint32_t *a) { a[0] = obj; return guest_call(c, rd32(rd32(obj) + 4u * (uint32_t)slot), n, a); }
+static uint32_t GB_Render(CPU *c, ComObj *self, const ComMethod *m) {
+    (void)m; Graph *g = G(self); uint32_t pin = M(1), a[6];
+    if (!pin) return 0x80004003u;   // E_POINTER
+    // IID_IAsyncReader {56a868aa-0ad4-11ce-b03a-0020af0ba770}
+    static const uint8_t iid[16] = {0xAA, 0x68, 0xA8, 0x56, 0xD4, 0x0A, 0xCE, 0x11, 0xB0, 0x3A, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70};
+    uint32_t giid = gmalloc(16), out = gmalloc(16);
+    memcpy(G2H(giid), iid, 16); wr32(out, 0);
+    a[1] = giid; a[2] = out;
+    uint32_t hr = vcall(c, pin, 0, 3, a), rd = rd32(out);
+    if (hr || !rd) { gfree(giid); gfree(out); rt_log("[dshow] Render: the pin has no IAsyncReader (0x%x)", hr); return 0x80040217u; }   // VFW_E_CANNOT_RENDER
+    a[1] = out; a[2] = out + 8;                     // Length(LONGLONG *total, LONGLONG *available)
+    hr = vcall(c, rd, 8, 3, a);
+    uint64_t total = (uint64_t)rd32(out) | (uint64_t)rd32(out + 4) << 32;
+    NSData *data = nil;
+    if (!hr && total && total < (256u << 20)) {
+        uint32_t buf = gmalloc((uint32_t)total);
+        a[1] = 0; a[2] = 0; a[3] = (uint32_t)total; a[4] = buf;   // SyncRead(LONGLONG pos (2 slots), LONG length, BYTE *buffer)
+        hr = vcall(c, rd, 7, 5, a);
+        if (hr == 0 || hr == 1) data = [NSData dataWithBytes:G2H(buf) length:(NSUInteger)total];   // S_OK / S_FALSE (short read)
+        gfree(buf);
+    }
+    vcall(c, rd, 2, 1, a);                          // Release the IAsyncReader
+    gfree(giid); gfree(out);
+    if (!data) { rt_log("[dshow] Render: reading the stream failed (0x%x, %llu bytes)", hr, (unsigned long long)total); return 0x80040217u; }
+    NSError *e = nil;
+    AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithData:data error:&e];
+    if (g->player) { CFRelease(g->player); g->player = NULL; }
+    if (!p) { rt_log("[dshow] Render: %s", e.localizedDescription.UTF8String); return 0x80040217u; }
+    [p prepareToPlay];
+    p.volume = amp(g->volume);
+    g->player = (void *)CFBridgingRetain(p);
+    g->complete = g->reported = 0;
+    rt_log("[dshow] Render: %llu bytes, %.1f s", (unsigned long long)total, p.duration);
+    return 0;
+}
 // IMediaControl
 static uint32_t MC_Run(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)m; Graph *g = G(self); [P(g) play]; g->running = 1; return 0; }
 static uint32_t MC_Pause(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)m; Graph *g = G(self); [P(g) pause]; g->running = 0; return 0; }
@@ -124,13 +163,14 @@ static uint32_t MP_put_CurrentPosition(CPU *c, ComObj *self, const ComMethod *m)
     return 0;
 }
 
-// nargs counts `this`; NULL fn: S_OK (dflt 0) without logging noise for the calls that need nothing
+// nargs counts `this`; OK: S_OK for the calls a graph that only plays one stream needs nothing for
+static uint32_t ok_(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)self; (void)m; return 0; }
 #define U {"QueryInterface", 3, DS_QI, 0}, {"AddRef", 1, DS_AddRef, 0}, {"Release", 1, DS_Release, 0}
-#define DISP {"GetTypeInfoCount", 2, NULL, 0}, {"GetTypeInfo", 4, NULL, 0}, {"GetIDsOfNames", 6, NULL, 0}, {"Invoke", 9, NULL, 0}
-#define OK(name, n) {name, (n) + 1, NULL, 0}
+#define DISP OK("GetTypeInfoCount", 1), OK("GetTypeInfo", 3), OK("GetIDsOfNames", 5), OK("Invoke", 8)
+#define OK(name, n) {name, (n) + 1, ok_, 0}
 static const ComMethod graph_m[] = {U, OK("AddFilter", 2), OK("RemoveFilter", 1), {"EnumFilters", 2, NULL, 0x80004001u},
     OK("FindFilterByName", 2), OK("ConnectDirect", 3), OK("Reconnect", 1), OK("Disconnect", 1), OK("SetDefaultSyncSource", 0),
-    OK("Connect", 2), OK("Render", 1), {"RenderFile", 3, GB_RenderFile, 0}, OK("AddSourceFilter", 3), OK("SetLogFile", 1),
+    OK("Connect", 2), {"Render", 2, GB_Render, 0}, {"RenderFile", 3, GB_RenderFile, 0}, OK("AddSourceFilter", 3), OK("SetLogFile", 1),
     OK("Abort", 0), OK("ShouldOperationContinue", 0)};
 static const ComMethod control_m[] = {U, DISP, {"Run", 1, MC_Run, 0}, {"Pause", 1, MC_Pause, 0}, {"Stop", 1, MC_Stop, 0},
     {"GetState", 3, MC_GetState, 0}, OK("RenderFile", 1), OK("AddSourceFilter", 2), OK("get_FilterCollection", 1),

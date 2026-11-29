@@ -3,7 +3,8 @@
 // What middleware such as Wwise uses: one primary buffer (format only) and secondary buffers, usually a single
 // looping one it keeps filling ahead of the play cursor (Lock / Unlock, GetCurrentPosition). A buffer's data lives
 // in guest memory; the CoreAudio render callback reads it directly, resamples to the device rate (linear), applies
-// volume and mixes every playing buffer to stereo (5.1 / 7.1 folded down). No 3D, no effects, no notifications.
+// volume, pan and simple 3D (distance rolloff and left/right from the listener) and mixes every playing buffer to
+// stereo (5.1 / 7.1 folded down). No effects, no notifications, no Doppler.
 // Formats: PCM 8/16/24/32-bit and IEEE float (WAVEFORMATEX / EXTENSIBLE).
 #include "com32.h"
 #include <math.h>
@@ -27,11 +28,18 @@ typedef struct Buffer {
     double pos;                              // play cursor, in frames
     int32_t volume, pan; uint32_t freq;      // hundredths of dB; Hz (0: the format's rate)
     float gain;
+    struct Buffer *shares;                   // DuplicateSoundBuffer: the buffer whose memory this one plays (not freed here)
+    int dup_refs;                            // duplicates still playing this buffer's memory
+    // 3D (IDirectSound3DBuffer): position, distances, mode (0 normal, 1 head-relative, 2 disabled)
+    int is3d; float pos3[3], min_d, max_d; uint32_t mode3;
+    struct { ComObj base; struct Buffer *b; } i3d;   // the IDirectSound3DBuffer object (or the primary's listener)
 } Buffer;
+// IDirectSound3DListener (one per device, on the primary buffer): position, orientation (front, top), rolloff
+static struct { float pos[3], front[3], top[3], rolloff, distance; } L = {{0, 0, 0}, {0, 0, 1}, {0, 1, 0}, 1, 1};
 typedef struct { ComObj base; uint32_t speaker_config; } Device;
 
 static pthread_mutex_t dmu = PTHREAD_MUTEX_INITIALIZER;
-static Buffer *bufs[256]; static int nbufs;
+static Buffer *bufs[2048]; static int nbufs;
 static AudioComponentInstance unit; static int unit_started;
 
 static inline float sample(const Buffer *b, uint64_t frame, uint32_t ch) {
@@ -68,12 +76,27 @@ static OSStatus render(void *ref, AudioUnitRenderActionFlags *fl, const AudioTim
         uint64_t frames = b->bytes / b->block_align;
         if (!frames) continue;
         double step = (double)(b->freq ? b->freq : b->rate) / OUT_RATE;
+        float gl = b->gain, gr = b->gain, pan = b->pan / 10000.f;
+        if (b->is3d && b->mode3 != 2) {   // inverse-distance rolloff past min distance, panned by the listener's right axis
+            float d[3]; for (int k = 0; k < 3; k++) d[k] = b->mode3 == 1 ? b->pos3[k] : b->pos3[k] - L.pos[k];
+            float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), mn = b->min_d > 0 ? b->min_d : 1, mx = b->max_d > mn ? b->max_d : 1e9f;
+            if (dist > mx) dist = mx;
+            float att = dist <= mn ? 1.f : mn / (mn + L.rolloff * (dist - mn));
+            gl *= att; gr *= att;
+            if (b->mode3 != 1) {   // right = top x front (left-handed: D3D's x right, y up, z forward)
+                float rx = L.top[1] * L.front[2] - L.top[2] * L.front[1], ry = L.top[2] * L.front[0] - L.top[0] * L.front[2],
+                      rz = L.top[0] * L.front[1] - L.top[1] * L.front[0], rl = sqrtf(rx * rx + ry * ry + rz * rz);
+                if (dist > 0 && rl > 0) pan += (d[0] * rx + d[1] * ry + d[2] * rz) / (dist * rl);
+            } else if (dist > 0) pan += d[0] / dist;
+        }
+        if (pan > 1) pan = 1; if (pan < -1) pan = -1;
+        if (pan > 0) gl *= 1 - pan; else gr *= 1 + pan;
         for (UInt32 k = 0; k < n; k++) {
             uint64_t f0 = (uint64_t)b->pos; double t = b->pos - (double)f0;
             if (f0 >= frames) { if (!b->looping) { b->playing = 0; b->pos = 0; break; } f0 %= frames; b->pos = (double)f0 + t; }
             uint64_t f1 = f0 + 1 < frames ? f0 + 1 : (b->looping ? 0 : f0);
             float l0, r0, l1, r1; frame_lr(b, f0, &l0, &r0); frame_lr(b, f1, &l1, &r1);
-            o[2 * k] += b->gain * (l0 + (l1 - l0) * (float)t); o[2 * k + 1] += b->gain * (r0 + (r1 - r0) * (float)t);
+            o[2 * k] += gl * (l0 + (l1 - l0) * (float)t); o[2 * k + 1] += gr * (r0 + (r1 - r0) * (float)t);
             b->pos += step;
         }
     }
@@ -109,9 +132,94 @@ static int set_format(Buffer *b, uint32_t fmt) {   // WAVEFORMATEX (18 bytes + c
 static const uint8_t IID_Unknown[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
 static const uint8_t IID_Buffer[16]  = {0x85, 0xFA, 0x9A, 0x27, 0x81, 0x49, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60};
 static const uint8_t IID_Buffer8[16] = {0x49, 0xA4, 0x25, 0x68, 0x24, 0x75, 0x82, 0x4D, 0x92, 0x0F, 0x50, 0xE3, 0x6A, 0xB3, 0xAB, 0x1E};
+// ---------------- IDirectSound3DBuffer / IDirectSound3DListener ----------------
+// One object per buffer (the primary buffer's is the listener); AddRef/Release go to the buffer
+static const uint8_t IID_3DBuffer[16]   = {0x86, 0xFA, 0x9A, 0x27, 0x81, 0x49, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60};
+static const uint8_t IID_3DListener[16] = {0x84, 0xFA, 0x9A, 0x27, 0x81, 0x49, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60};
+#define B3 (((struct { ComObj base; Buffer *b; } *)s)->b)
+static uint32_t t_AddRef(CPU *c, ComObj *s, const ComMethod *m) { return com_addref(&B3->base); }
+static uint32_t t_Release(CPU *c, ComObj *s, const ComMethod *m) { return com_release(&B3->base); }
+static uint32_t t_QueryInterface(CPU *c, ComObj *s, const ComMethod *m) {   // back to the buffer's own interfaces
+    uint32_t a[3] = {B3->base.guest, M(1), M(2)};
+    return guest_call(c, rd32(rd32(B3->base.guest)), 3, a);
+}
+static uint32_t t_ok(CPU *c, ComObj *s, const ComMethod *m) { return DS_OK; }
+static void wvec(uint32_t p, const float *v) { if (p) memcpy(G2H(p), v, 12); }
+static void wf(uint32_t p, float f) { if (p) memcpy(G2H(p), &f, 4); }
+static float rf(uint32_t p) { float f; memcpy(&f, G2H(p), 4); return f; }
+// buffer: SetPosition(x, y, z, apply), SetMinDistance(f, apply), SetMaxDistance, SetMode(mode, apply), SetAllParameters(DS3DBUFFER *, apply)
+static uint32_t tb_GetPosition(CPU *c, ComObj *s, const ComMethod *m) { wvec(M(1), B3->pos3); return DS_OK; }
+static uint32_t tb_SetPosition(CPU *c, ComObj *s, const ComMethod *m) { B3->pos3[0] = MF(1); B3->pos3[1] = MF(2); B3->pos3[2] = MF(3); return DS_OK; }
+static uint32_t tb_GetMinDistance(CPU *c, ComObj *s, const ComMethod *m) { wf(M(1), B3->min_d); return DS_OK; }
+static uint32_t tb_SetMinDistance(CPU *c, ComObj *s, const ComMethod *m) { B3->min_d = MF(1); return DS_OK; }
+static uint32_t tb_GetMaxDistance(CPU *c, ComObj *s, const ComMethod *m) { wf(M(1), B3->max_d); return DS_OK; }
+static uint32_t tb_SetMaxDistance(CPU *c, ComObj *s, const ComMethod *m) { B3->max_d = MF(1); return DS_OK; }
+static uint32_t tb_GetMode(CPU *c, ComObj *s, const ComMethod *m) { if (M(1)) wr32(M(1), B3->mode3); return DS_OK; }
+static uint32_t tb_SetMode(CPU *c, ComObj *s, const ComMethod *m) { B3->mode3 = M(1); return DS_OK; }
+static uint32_t tb_GetAll(CPU *c, ComObj *s, const ComMethod *m) {   // DS3DBUFFER (64 bytes)
+    uint32_t p = M(1); if (!p) return DSERR_INVALIDPARAM;
+    memset(G2H(p + 4), 0, 60); wvec(p + 4, B3->pos3); wr32(p + 28, 360); wr32(p + 32, 360); wf(p + 44, 1);
+    wf(p + 52, B3->min_d); wf(p + 56, B3->max_d); wr32(p + 60, B3->mode3);
+    return DS_OK;
+}
+static uint32_t tb_SetAll(CPU *c, ComObj *s, const ComMethod *m) {
+    uint32_t p = M(1); if (!p) return DSERR_INVALIDPARAM;
+    memcpy(B3->pos3, G2H(p + 4), 12); B3->min_d = rf(p + 52); B3->max_d = rf(p + 56); B3->mode3 = rd32(p + 60);
+    return DS_OK;
+}
+static uint32_t tb_GetZero(CPU *c, ComObj *s, const ComMethod *m) { if (M(1)) memset(G2H(M(1)), 0, 12); if (m->nargs > 2 && M(2)) wr32(M(2), 0); return DS_OK; }
+#define T3 {"QueryInterface", 3, t_QueryInterface, 0, 0, 0}, {"AddRef", 1, t_AddRef, 0, 0, 0}, {"Release", 1, t_Release, 0, 0, 0}
+static const ComMethod buf3d_m[] = {T3,
+    {"GetAllParameters", 2, tb_GetAll, 0, 0, 0}, {"GetConeAngles", 3, tb_GetZero, 0, 0, 0}, {"GetConeOrientation", 2, tb_GetZero, 0, 0, 0},
+    {"GetConeOutsideVolume", 2, tb_GetZero, 0, 0, 0}, {"GetMaxDistance", 2, tb_GetMaxDistance, 0, 0, 0},
+    {"GetMinDistance", 2, tb_GetMinDistance, 0, 0, 0}, {"GetMode", 2, tb_GetMode, 0, 0, 0}, {"GetPosition", 2, tb_GetPosition, 0, 0, 0},
+    {"GetVelocity", 2, tb_GetZero, 0, 0, 0}, {"SetAllParameters", 3, tb_SetAll, 0, 0, 0}, {"SetConeAngles", 4, t_ok, 0, 0, 0},
+    {"SetConeOrientation", 5, t_ok, 0, 0, 0}, {"SetConeOutsideVolume", 3, t_ok, 0, 0, 0}, {"SetMaxDistance", 3, tb_SetMaxDistance, 0, 0, 0},
+    {"SetMinDistance", 3, tb_SetMinDistance, 0, 0, 0}, {"SetMode", 3, tb_SetMode, 0, 0, 0}, {"SetPosition", 5, tb_SetPosition, 0, 0, 0},
+    {"SetVelocity", 5, t_ok, 0, 0, 0}};
+static ComClass buf3d_cls = {"IDirectSound3DBuffer", sizeof buf3d_m / sizeof *buf3d_m, buf3d_m, 0, NULL};
+// listener: SetPosition(x, y, z, apply), SetOrientation(fx, fy, fz, tx, ty, tz, apply), SetRolloffFactor(f, apply)...
+static uint32_t tl_GetPosition(CPU *c, ComObj *s, const ComMethod *m) { wvec(M(1), L.pos); return DS_OK; }
+static uint32_t tl_SetPosition(CPU *c, ComObj *s, const ComMethod *m) { L.pos[0] = MF(1); L.pos[1] = MF(2); L.pos[2] = MF(3); return DS_OK; }
+static uint32_t tl_GetOrientation(CPU *c, ComObj *s, const ComMethod *m) { wvec(M(1), L.front); wvec(M(2), L.top); return DS_OK; }
+static uint32_t tl_SetOrientation(CPU *c, ComObj *s, const ComMethod *m) {
+    L.front[0] = MF(1); L.front[1] = MF(2); L.front[2] = MF(3); L.top[0] = MF(4); L.top[1] = MF(5); L.top[2] = MF(6); return DS_OK;
+}
+static uint32_t tl_GetRolloff(CPU *c, ComObj *s, const ComMethod *m) { wf(M(1), L.rolloff); return DS_OK; }
+static uint32_t tl_SetRolloff(CPU *c, ComObj *s, const ComMethod *m) { L.rolloff = MF(1); return DS_OK; }
+static uint32_t tl_GetDistance(CPU *c, ComObj *s, const ComMethod *m) { wf(M(1), L.distance); return DS_OK; }
+static uint32_t tl_SetDistance(CPU *c, ComObj *s, const ComMethod *m) { L.distance = MF(1); return DS_OK; }
+static uint32_t tl_GetDoppler(CPU *c, ComObj *s, const ComMethod *m) { wf(M(1), 1); return DS_OK; }
+static uint32_t tl_GetAll(CPU *c, ComObj *s, const ComMethod *m) {   // DS3DLISTENER (64 bytes)
+    uint32_t p = M(1); if (!p) return DSERR_INVALIDPARAM;
+    memset(G2H(p + 4), 0, 60); wvec(p + 4, L.pos); wvec(p + 28, L.front); wvec(p + 40, L.top);
+    wf(p + 52, L.distance); wf(p + 56, L.rolloff); wf(p + 60, 1);
+    return DS_OK;
+}
+static uint32_t tl_SetAll(CPU *c, ComObj *s, const ComMethod *m) {
+    uint32_t p = M(1); if (!p) return DSERR_INVALIDPARAM;
+    memcpy(L.pos, G2H(p + 4), 12); memcpy(L.front, G2H(p + 28), 12); memcpy(L.top, G2H(p + 40), 12);
+    L.distance = rf(p + 52); L.rolloff = rf(p + 56);
+    return DS_OK;
+}
+static const ComMethod listener_m[] = {T3,
+    {"GetAllParameters", 2, tl_GetAll, 0, 0, 0}, {"GetDistanceFactor", 2, tl_GetDistance, 0, 0, 0},
+    {"GetDopplerFactor", 2, tl_GetDoppler, 0, 0, 0}, {"GetOrientation", 3, tl_GetOrientation, 0, 0, 0},
+    {"GetPosition", 2, tl_GetPosition, 0, 0, 0}, {"GetRolloffFactor", 2, tl_GetRolloff, 0, 0, 0}, {"GetVelocity", 2, tb_GetZero, 0, 0, 0},
+    {"SetAllParameters", 3, tl_SetAll, 0, 0, 0}, {"SetDistanceFactor", 3, tl_SetDistance, 0, 0, 0}, {"SetDopplerFactor", 3, t_ok, 0, 0, 0},
+    {"SetOrientation", 8, tl_SetOrientation, 0, 0, 0}, {"SetPosition", 5, tl_SetPosition, 0, 0, 0},
+    {"SetRolloffFactor", 3, tl_SetRolloff, 0, 0, 0}, {"SetVelocity", 5, t_ok, 0, 0, 0}, {"CommitDeferredSettings", 1, t_ok, 0, 0, 0}};
+static ComClass listener_cls = {"IDirectSound3DListener", sizeof listener_m / sizeof *listener_m, listener_m, 0, NULL};
+static uint32_t i3d_get(Buffer *b) {
+    if (!b->i3d.base.guest) { b->i3d.b = b; com_wrap(&b->i3d.base, b->primary ? &listener_cls : &buf3d_cls); }
+    com_addref(&b->base);
+    return b->i3d.base.guest;
+}
+
 static uint32_t b_QueryInterface(CPU *c, ComObj *s, const ComMethod *m) {
     const uint8_t *g = gp(M(1));
     if (g && M(2) && (!memcmp(g, IID_Unknown, 16) || !memcmp(g, IID_Buffer, 16) || !memcmp(g, IID_Buffer8, 16))) { com_addref(s); wr32(M(2), s->guest); return DS_OK; }
+    if (g && M(2) && ((B->primary && !memcmp(g, IID_3DListener, 16)) || (!B->primary && !memcmp(g, IID_3DBuffer, 16)))) { B->is3d |= !B->primary; wr32(M(2), i3d_get(B)); return DS_OK; }
     if (g) rt_log("[dsound] buffer QueryInterface {%08x-%04x-...}: not supported", *(uint32_t *)g, *(uint16_t *)(g + 4));
     if (M(2)) wr32(M(2), 0);
     return E_NOINTERFACE;
@@ -193,7 +301,9 @@ static void buffer_destroy(ComObj *s) {
     B->dead = 1; B->playing = 0;
     for (int i = 0; i < nbufs; i++) if (bufs[i] == B) { bufs[i] = bufs[--nbufs]; break; }
     pthread_mutex_unlock(&dmu);
-    if (B->mem) gfree(B->mem);
+    // a duplicate plays its source's memory; a source still shared by duplicates leaves its memory to them
+    if (B->shares) { pthread_mutex_lock(&dmu); B->shares->dup_refs--; pthread_mutex_unlock(&dmu); }
+    else if (B->mem && !B->dup_refs) gfree(B->mem);
     B->mem = 0;
 }
 static const ComMethod buffer_m[] = {
@@ -216,7 +326,7 @@ static uint32_t d_CreateSoundBuffer(CPU *c, ComObj *s, const ComMethod *m) {
     if (!desc || !M(2)) return DSERR_INVALIDPARAM;
     uint32_t flags = rd32(desc + 4), bytes = rd32(desc + 8), fmt = rd32(desc + 16);
     Buffer *b = calloc(1, sizeof *b);
-    b->gain = 1;
+    b->gain = 1; b->min_d = 1; b->max_d = 1e9f; b->is3d = (flags & 0x10) != 0;   // DSBCAPS_CTRL3D
     if (flags & DSBCAPS_PRIMARYBUFFER) {
         b->primary = 1; b->channels = 2; b->rate = OUT_RATE; b->bits = 16; b->block_align = 4; b->tag = 1; b->fmt_len = 18;
         uint8_t f[18] = {1, 0, 2, 0}; uint32_t r = OUT_RATE, avg = OUT_RATE * 4; memcpy(f + 4, &r, 4); memcpy(f + 8, &avg, 4); f[12] = 4; f[14] = 16;
@@ -229,9 +339,26 @@ static uint32_t d_CreateSoundBuffer(CPU *c, ComObj *s, const ComMethod *m) {
         memset(G2H(b->mem), b->bits == 8 ? 0x80 : 0, b->bytes);
     }
     wr32(M(2), com_wrap(&b->base, &buffer_cls));
-    pthread_mutex_lock(&dmu); if (nbufs < 256) bufs[nbufs++] = b; pthread_mutex_unlock(&dmu);
+    pthread_mutex_lock(&dmu); if (nbufs < 2048) bufs[nbufs++] = b; pthread_mutex_unlock(&dmu);
     if (b->primary) rt_log("[dsound] primary buffer");
     else rt_log("[dsound] buffer: %u bytes, %u ch %u Hz %u bits%s (flags 0x%x)", b->bytes, b->channels, b->rate, b->bits, b->is_float ? " float" : "", flags);
+    return DS_OK;
+}
+// DuplicateSoundBuffer(source, **out): a new buffer (its own cursor, volume, 3D state) playing the source's memory
+static uint32_t d_DuplicateSoundBuffer(CPU *c, ComObj *s, const ComMethod *m) {
+    Buffer *src = (Buffer *)com_host(M(1));
+    if (!src || src->primary || !M(2)) { if (M(2)) wr32(M(2), 0); return DSERR_INVALIDPARAM; }
+    Buffer *b = calloc(1, sizeof *b);
+    pthread_mutex_lock(&dmu);
+    Buffer *root = src->shares ? src->shares : src;
+    b->mem = root->mem; b->bytes = root->bytes; b->shares = root; root->dup_refs++;
+    pthread_mutex_unlock(&dmu);
+    b->tag = src->tag; b->channels = src->channels; b->rate = src->rate; b->bits = src->bits; b->block_align = src->block_align;
+    b->is_float = src->is_float; memcpy(b->fmt, src->fmt, sizeof b->fmt); b->fmt_len = src->fmt_len;
+    b->volume = src->volume; b->gain = src->gain; b->pan = src->pan; b->freq = src->freq;
+    b->is3d = src->is3d; b->min_d = src->min_d; b->max_d = src->max_d; b->mode3 = src->mode3; memcpy(b->pos3, src->pos3, 12);
+    wr32(M(2), com_wrap(&b->base, &buffer_cls));
+    pthread_mutex_lock(&dmu); if (nbufs < 2048) bufs[nbufs++] = b; pthread_mutex_unlock(&dmu);
     return DS_OK;
 }
 static uint32_t d_GetCaps(CPU *c, ComObj *s, const ComMethod *m) {   // DSCAPS (96 bytes; dwSize kept)
@@ -251,7 +378,7 @@ static uint32_t d_QueryInterface(CPU *c, ComObj *s, const ComMethod *m) { com_ad
 static const ComMethod device_m[] = {
     {"QueryInterface", 3, d_QueryInterface, 0, 0, 0}, {"AddRef", 1, com_AddRef, 0, 0, 0}, {"Release", 1, com_Release, 0, 0, 0},
     {"CreateSoundBuffer", 4, d_CreateSoundBuffer, 0, 0, 0}, {"GetCaps", 2, d_GetCaps, 0, 0, 0},
-    {"DuplicateSoundBuffer", 3, NULL, 0x80004001u, 0, 0}, {"SetCooperativeLevel", 3, d_ok, 0, 0, 0}, {"Compact", 1, d_ok, 0, 0, 0},
+    {"DuplicateSoundBuffer", 3, d_DuplicateSoundBuffer, 0, 0, 0}, {"SetCooperativeLevel", 3, d_ok, 0, 0, 0}, {"Compact", 1, d_ok, 0, 0, 0},
     {"GetSpeakerConfig", 2, d_GetSpeakerConfig, 0, 0, 0}, {"SetSpeakerConfig", 2, d_SetSpeakerConfig, 0, 0, 0},
     {"Initialize", 2, d_ok, 0, 0, 0}, {"VerifyCertification", 2, d_VerifyCertification, 0, 0, 0},
 };
