@@ -730,19 +730,60 @@ static MtlTex sfx_out; static id<MTLTexture> tfx_motion; static id<MTLComputePip
 static uint32_t sfx_iw, sfx_ih, sfx_ow, sfx_oh; static MTLPixelFormat sfx_fmt, sfx_dfmt; static int sfx_temporal = -1;
 static const char *motion_src =
     "#include <metal_stdlib>\n using namespace metal;\n"
+    // dep: the world's depth; fp: the final depth, where something drawn after a mid-frame depth clear (a first-person
+    // weapon, which moves with the camera) is nearer than 1: no motion there
     "kernel void motion(depth2d<float, access::read> dep [[texture(0)]], texture2d<half, access::write> mv [[texture(1)]],\n"
-    "                   constant float4x4 &reproj [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "                   depth2d<float, access::read> fp [[texture(2)]], constant float4x4 &reproj [[buffer(0)]],\n"
+    "                   constant uint &has_fp [[buffer(1)]], constant float2 &jit [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {\n"
     "    uint w = mv.get_width(), h = mv.get_height(); if (p.x >= w || p.y >= h) return;\n"
-    "    float2 uv = (float2(p) + 0.5) / float2(w, h);\n"
-    "    float d = dep.read(uint2(float2(p) * float2(dep.get_width(), dep.get_height()) / float2(w, h)));\n"
+    // the pixel's surface was drawn jittered: where it is unjittered (jit: the content's shift, in uv) is what moves
+    "    float2 uv = (float2(p) + 0.5) / float2(w, h) - jit;\n"
+    "    uint2 q = uint2(float2(p) * float2(dep.get_width(), dep.get_height()) / float2(w, h));\n"
+    "    if (has_fp != 0 && fp.read(q) < 1.0) { mv.write(half4(0), p); return; }\n"
+    "    float d = dep.read(q);\n"
     "    float4 c = reproj * float4(uv.x * 2 - 1, 1 - uv.y * 2, d, 1);\n"
     "    float2 prev = c.w > 1e-6 ? float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5) : uv;\n"
     "    mv.write(half4(half2(prev - uv), 0, 0), p);\n"
     "}\n";
+// From the cameras themselves: depth -> distance along the view direction -> a position relative to this frame's
+// camera -> last frame's camera (its offset: delta) -> its screen. Inverting the world-to-clip matrix instead is
+// numerically fragile: with a far plane thousands of times the near one its depth and w rows differ by 1e-5, and in
+// 32-bit floats the recovered distances wobbled frame to frame (ground flicker while walking, not while turning).
+// cam: this frame's dir, up, right, l, r, t, b, n, f (15 floats), last frame's the same, delta (3)
+static const char *motion_cam_src =
+    "#include <metal_stdlib>\n using namespace metal;\n"
+    "struct Cam { float c[15]; float p[15]; float d[3]; };\n"
+    "kernel void motion_cam(depth2d<float, access::read> dep [[texture(0)]], texture2d<half, access::write> mv [[texture(1)]],\n"
+    "                   depth2d<float, access::read> fp [[texture(2)]], constant Cam &k [[buffer(0)]],\n"
+    "                   constant uint &has_fp [[buffer(1)]], constant float2 &jit [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    uint w = mv.get_width(), h = mv.get_height(); if (p.x >= w || p.y >= h) return;\n"
+    "    float2 uv = (float2(p) + 0.5) / float2(w, h) - jit;\n"
+    "    uint2 q = uint2(float2(p) * float2(dep.get_width(), dep.get_height()) / float2(w, h));\n"
+    "    if (has_fp != 0 && fp.read(q) < 1.0) { mv.write(half4(0), p); return; }\n"
+    "    float z = dep.read(q);\n"
+    "    float3 D = float3(k.c[0], k.c[1], k.c[2]), U = float3(k.c[3], k.c[4], k.c[5]), R = float3(k.c[6], k.c[7], k.c[8]);\n"
+    "    float l = k.c[9], r = k.c[10], t = k.c[11], b = k.c[12], n = k.c[13], f = k.c[14];\n"
+    "    float ff = f / (f - n), den = 1.0 - z / ff;\n"
+    "    float dv = den > n / f * 0.5 ? n / den : f;\n"
+    "    float2 ndc = float2(uv.x * 2 - 1, 1 - uv.y * 2);\n"
+    "    float tx = l + (ndc.x + 1) * 0.5 * (r - l), ty = b + (ndc.y + 1) * 0.5 * (t - b);\n"
+    "    float3 v = dv * D + dv * tx * R + dv * ty * U + float3(k.d[0], k.d[1], k.d[2]);\n"
+    "    float3 D2 = float3(k.p[0], k.p[1], k.p[2]), U2 = float3(k.p[3], k.p[4], k.p[5]), R2 = float3(k.p[6], k.p[7], k.p[8]);\n"
+    "    float l2 = k.p[9], r2 = k.p[10], t2 = k.p[11], b2 = k.p[12];\n"
+    "    float d2 = dot(v, D2);\n"
+    "    if (d2 < 1e-4) { mv.write(half4(0), p); return; }\n"
+    "    float2 n2 = float2(2 * (dot(v, R2) / d2 - l2) / (r2 - l2) - 1, 2 * (dot(v, U2) / d2 - b2) / (t2 - b2) - 1);\n"
+    "    float2 prev = float2(n2.x * 0.5 + 0.5, 0.5 - n2.y * 0.5);\n"
+    "    mv.write(half4(half2(prev - uv), 0, 0), p);\n"
+    "}\n";
+static id<MTLComputePipelineState> motion_cam_pso;
+const float *mtlr_motion_cam;   // set by d3d9_metal.cpp for the next mtlr_scene_upscale: 33 floats (see motion_cam_src)
 static void scr_read(MtlTex t);
-MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, const float reproj[16], float jx, float jy, int reset) {
+float mtlr_mv_sign = 1;   // debugging: the motion vectors' sign as MetalFX reads them (d3d9_metal.cpp taa.cfg mvsign)
+float mvj_x, mvj_y;   // the content shift the scene was drawn with this frame (pixels), for the motion vectors (d3d9_metal.cpp)
+MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, MtlTex fp_depth, const float reproj[16], float jx, float jy, int reset) {
     static int on = -1; if (on < 0) { const char *e = getenv("RT_SCENE_FX"); on = !(e && *e == '0'); }
-    Tex *a = tget(src), *z = tget(depth);
+    Tex *a = tget(src), *z = tget(depth), *zf = tget(fp_depth);
     if (!on || !active || !a || !a->tex) return 0;
     id<MTLTexture> in = a->tex, dt = z && reproj ? z->tex : nil;
     int temporal = dt != nil;
@@ -801,21 +842,33 @@ MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, co
     }
     if ((!sfx && !tfx) || !sfx_out) return 0;
     pend_flush(src); pend_flush(sfx_out); scr_read(src);
-    if (tfx) { pend_flush(depth); scr_read(depth); }
+    if (tfx) { pend_flush(depth); scr_read(depth); if (zf) { pend_flush(fp_depth); scr_read(fp_depth); } }
     ensure_cmd(); end_encoder(); flush_uploads(cmd);
     id<MTLTexture> out = tget(sfx_out)->tex;
     if (tfx) {
         float m[16]; memcpy(m, reproj, sizeof m);   // row-major (clip = M p); Metal's float4x4 is column-major
         simd_float4x4 r = {{{m[0], m[4], m[8], m[12]}, {m[1], m[5], m[9], m[13]}, {m[2], m[6], m[10], m[14]}, {m[3], m[7], m[11], m[15]}}};
+        if (mtlr_motion_cam && !motion_cam_pso) {
+            NSError *err = nil;
+            id<MTLLibrary> l = [dev newLibraryWithSource:@(motion_cam_src) options:nil error:&err];
+            id<MTLFunction> f = [l newFunctionWithName:@"motion_cam"];
+            motion_cam_pso = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+            if (!motion_cam_pso) rt_log("[mtl] camera motion vector kernel: %s", err.localizedDescription.UTF8String);
+        }
+        int by_cam = mtlr_motion_cam && motion_cam_pso;
         id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
-        [ce setComputePipelineState:motion_pso];
-        [ce setTexture:dt atIndex:0]; [ce setTexture:tfx_motion atIndex:1];
-        [ce setBytes:&r length:sizeof r atIndex:0];
+        [ce setComputePipelineState:by_cam ? motion_cam_pso : motion_pso];
+        uint32_t has_fp = zf && zf->tex ? 1 : 0;
+        [ce setTexture:dt atIndex:0]; [ce setTexture:tfx_motion atIndex:1]; [ce setTexture:has_fp ? zf->tex : dt atIndex:2];
+        float jit_uv[2] = {mvj_x / (float)iw, mvj_y / (float)ih};
+        if (by_cam) [ce setBytes:mtlr_motion_cam length:33 * sizeof(float) atIndex:0];
+        else [ce setBytes:&r length:sizeof r atIndex:0];
+        [ce setBytes:&has_fp length:4 atIndex:1]; [ce setBytes:jit_uv length:8 atIndex:2];
         [ce dispatchThreads:MTLSizeMake(iw, ih, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [ce endEncoding];
         tfx.colorTexture = in; tfx.depthTexture = dt; tfx.motionTexture = tfx_motion; tfx.outputTexture = out;
         tfx.inputContentWidth = iw; tfx.inputContentHeight = ih;
-        tfx.motionVectorScaleX = (float)iw; tfx.motionVectorScaleY = (float)ih;
+        tfx.motionVectorScaleX = mtlr_mv_sign * (float)iw; tfx.motionVectorScaleY = mtlr_mv_sign * (float)ih;
         tfx.jitterOffsetX = jx; tfx.jitterOffsetY = jy;
         tfx.depthReversed = NO;
         tfx.reset = reset ? YES : NO;

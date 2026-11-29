@@ -437,7 +437,12 @@ struct Query : Obj<DefQuery9> {
 };
 
 // ---------------- the device ----------------
-extern "C" int rt_game_view_proj(float m[16]);   // the game's camera (temporal upscaling; weak default below)
+extern "C" int rt_game_view_proj(float m[16]);
+extern "C" float mvj_x, mvj_y;
+// the camera's frame for motion vectors (weak default below): position, and dir, up, right, frustum l r t b n f
+extern "C" int rt_game_camera(double pos[3], float cam[15]);
+extern "C" const float *mtlr_motion_cam;
+extern "C" float mtlr_mv_sign;   // mtl_render.m: the jitter the motion vectors correct for
 struct Direct3D;
 struct Device : Obj<DefDevice9> {
     Direct3D *d3d; uint32_t hwnd = 0; D3DPRESENT_PARAMETERS pp{}; D3DDEVICE_CREATION_PARAMETERS cp{};
@@ -459,8 +464,24 @@ struct Device : Obj<DefDevice9> {
     // the viewport, on draws into scaled targets with a depth buffer: the scene, not full-screen post passes) and the
     // depth buffer those draws used
     bool taa = false; float jit_x = 0, jit_y = 0; MtlTex scene_depth = 0;
+    int taa_sx = 1, taa_sy = 1, taa_mvjit = 1, taa_world_cam = 1;
+    int force_af = -1;   // forced anisotropic filtering (RT_FORCE_AF; taa.cfg af=)
+    // added to temporal upscaling's mip bias (RT_TAA_MIPBIAS; taa.cfg mipbias=): -0.6 more, about -1 at 77%, looked
+    // sharpest without shimmer in FNV
+    float taa_mipbias = -0.6f;   // the jitter's sign as MetalFX is told it; motion vectors corrected for it (taa.cfg)
+    // a depth-only clear of the scene's depth mid-frame (a first-person pass drawn over the world): the world's depth
+    // is copied first (world_depth), for motion vectors that see the world, not the cleared buffer
+    MtlTex world_depth = 0; uint64_t world_depth_frame = ~0ull; uint32_t wd_w = 0, wd_h = 0, wd_fmt = 0;
+    // the camera as the world was drawn with it: read when the world's depth is saved (by the end of the frame the
+    // game's camera may be the first-person one, another depth range)
+    float world_vp[16]; bool world_vp_ok = false;
+    double world_pos[3]; float world_cam[15]; bool world_cam_ok = false;
+    double prev_pos[3]; float prev_cam[15]; bool have_prev_cam = false;
+    double prev2_pos[3]; float prev2_cam[15]; bool have_prev2_cam = false; int taa_camlag = 0;   // debugging (taa.cfg camlag=1)
     double prev_vp[16] = {}; bool have_prev = false; uint64_t prev_frame = 0;
     MtlTex upscale_scene(Texture *x);
+    // temporal upscaling will run (render scale below 1, RT_TAA not 0): decided before the scene's targets are made
+    bool temporal_wanted() const { const char *e = getenv("RT_TAA"); return rscale < 1.f && !(e && *e == '0'); }
     bool scaled_size(uint32_t w, uint32_t h, DWORD usage, uint32_t *pw, uint32_t *ph) const {
         *pw = w; *ph = h;
         if (rscale >= 1.f || !(usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) || w != pp.BackBufferWidth || h != pp.BackBufferHeight) return false;
@@ -653,6 +674,13 @@ struct Device : Obj<DefDevice9> {
                 m.mag = s[D3DSAMP_MAGFILTER] >= D3DTEXF_LINEAR ? 1 : 0;
                 m.mip = s[D3DSAMP_MIPFILTER] == D3DTEXF_NONE ? 0 : s[D3DSAMP_MIPFILTER] == D3DTEXF_POINT ? 1 : 2;
                 m.aniso = aniso ? (uint8_t)std::min<DWORD>(16, std::max<DWORD>(1, s[D3DSAMP_MAXANISOTROPY])) : 1;
+                // forced filtering (RT_FORCE_AF=n, or taa.cfg af=n), as a GPU driver's setting does: n-times anisotropic
+                // and trilinear for textures sampled with linear filtering and mipmaps (not point-sampled ones: lookup
+                // tables, shadow maps, render targets read texel for texel)
+                if (force_af > 1 && m.min && tf && !tf->depth && t) {
+                    if (m.mip == 1) m.mip = 2;
+                    if (m.mip == 2 && m.aniso < force_af) m.aniso = (uint8_t)force_af;
+                }
                 auto addr = [](DWORD a) -> uint8_t {
                     switch (a) { case D3DTADDRESS_WRAP: return 2; case D3DTADDRESS_MIRROR: return 3; case D3DTADDRESS_CLAMP: return 0;
                                  case D3DTADDRESS_BORDER: return 5; case D3DTADDRESS_MIRRORONCE: return 1; default: return 2; } };
@@ -661,6 +689,10 @@ struct Device : Obj<DefDevice9> {
                 m.border = (bc >> 24) == 0 ? 0 : (bc & 0xFFFFFF) == 0 ? 1 : 2;
                 m.srgb = s[D3DSAMP_SRGBTEXTURE] ? 1 : 0;
                 m.lod_bias = fbits(s[D3DSAMP_MIPMAPLODBIAS]);
+                // temporal upscaling: the scene's textures sampled at the detail of the output resolution, not the render
+                // scale's (log2 of the scale, as DLSS and FSR ask; taa.cfg mipbias= adds to it): the upscaler rebuilds the
+                // detail from the jittered frames, and without the bias it has only the blurrier mips to work with
+                if (taa && m.mip && stage == SM3_STAGE_PIXEL && rt[0] && rt[0]->scaled) m.lod_bias += log2f(rscale) + taa_mipbias;
                 m.max_level = (float)s[D3DSAMP_MAXMIPLEVEL];
                 m.compare = tf && tf->depth && tf->compare ? (uint8_t)(3 + 1) : 0;   // MTLCompareFunctionLessEqual
                 if (m.compare) { m.min = m.mag = 1; m.mip = 0; m.aniso = 1; }   // hardware PCF: bilinear compare
@@ -844,6 +876,8 @@ struct Device : Obj<DefDevice9> {
                 Texture *x = textures[i]->GetType() == D3DRTYPE_CUBETEXTURE ? static_cast<CubeTexture *>(textures[i])->t : static_cast<Texture *>(textures[i]);
                 char b[8]; o += (size_t)snprintf(tx + o, sizeof tx - o, " %d:%u/%s%s", i, x->tex, fmt_name(x->format, b), ss[i][D3DSAMP_SRGBTEXTURE] ? "s" : "");
             }
+            rt_log("[cap] ss0 min %lu mag %lu mip %lu aniso %lu, ss1 min %lu mip %lu aniso %lu", (unsigned long)ss[0][D3DSAMP_MINFILTER], (unsigned long)ss[0][D3DSAMP_MAGFILTER],
+                   (unsigned long)ss[0][D3DSAMP_MIPFILTER], (unsigned long)ss[0][D3DSAMP_MAXANISOTROPY], (unsigned long)ss[1][D3DSAMP_MINFILTER], (unsigned long)ss[1][D3DSAMP_MIPFILTER], (unsigned long)ss[1][D3DSAMP_MAXANISOTROPY]);
             rt_log("[cap] draw vs %08x ps %08x rt %u,%u ds %u z%lu/%lu/%lu st%lu blend %lu %lu/%lu cw %lx at %lu srgbw %lu inst %u%s",
                    vs->hash, ps->hash, rt[0] ? rt[0]->tex : 0, rt[1] ? rt[1]->tex : 0, ds ? ds->tex : 0,
                    (unsigned long)rs[D3DRS_ZENABLE], (unsigned long)rs[D3DRS_ZWRITEENABLE], (unsigned long)rs[D3DRS_ZFUNC], (unsigned long)rs[D3DRS_STENCILENABLE],
@@ -1007,7 +1041,15 @@ struct Device : Obj<DefDevice9> {
             d.swizzle = f.swizzle; d.format = f.mtl; d.width = w; d.height = h; d.depth = 1;
             s->pw = w; s->ph = h;
             if (force_scale != 0 && (force_scale == 1 ? (s->pw = std::max(1u, (uint32_t)lroundf(w * rscale)), s->ph = std::max(1u, (uint32_t)lroundf(h * rscale)), true)
-                                                      : scaled_size(w, h, usage, &s->pw, &s->ph))) { s->scaled = true; d.width = s->pw; d.height = s->ph; }
+                                                      : scaled_size(w, h, usage, &s->pw, &s->ph))) {
+                s->scaled = true; d.width = s->pw; d.height = s->ph;
+                // temporal upscaling is the scene's anti-aliasing: its targets aren't multisampled (MetalFX and the motion
+                // vectors read their depth texel for texel; and 4x MSAA under it is GPU time for nothing)
+                if (temporal_wanted() && s->samples > 1) {
+                    static int n; if (n++ < 2) rt_log("[d3dm] temporal upscaling: the scene's %ux%u %ux multisampled %s isn't multisampled", w, h, s->samples, (usage & D3DUSAGE_DEPTHSTENCIL) ? "depth" : "target");
+                    s->samples = 1; d.samples = 1;
+                }
+            }
             s->tex = mtlr_tex_create(&d);
             if (s->samples > 1) rt_log("[d3dm] %ux%u %s surface, %ux multisampled", w, h, (usage & D3DUSAGE_DEPTHSTENCIL) ? "depth" : "color", s->samples);
         }
@@ -1273,6 +1315,24 @@ struct Device : Obj<DefDevice9> {
         int f = ((flags & D3DCLEAR_TARGET) ? MTLR_CLEAR_COLOR : 0) | ((flags & D3DCLEAR_ZBUFFER) ? MTLR_CLEAR_DEPTH : 0) | ((flags & D3DCLEAR_STENCIL) ? MTLR_CLEAR_STENCIL : 0);
         if (capture == 1) rt_log("[cap] clear 0x%lx color %08x z %.3f rt %u ds %u vp %lu,%lu %lux%lu", (unsigned long)flags, (unsigned)c, z, rt[0] ? rt[0]->tex : 0, ds ? ds->tex : 0,
                                  (unsigned long)vp.X, (unsigned long)vp.Y, (unsigned long)vp.Width, (unsigned long)vp.Height);
+        if (taa && (flags & D3DCLEAR_ZBUFFER) && !(flags & D3DCLEAR_TARGET)) {
+            Surface *zs = depth_for_targets();
+            if (zs && zs->scaled && zs->tex && zs->tex == scene_depth) {
+                const MtlTexDesc *d = mtlr_tex_desc(zs->tex);
+                if (d && (!world_depth || wd_w != d->width || wd_h != d->height || wd_fmt != d->format)) {
+                    if (world_depth) mtlr_tex_destroy(world_depth);
+                    MtlTexDesc c = *d; c.levels = 1; c.usage = MTLR_USE_SAMPLE | MTLR_USE_TARGET;
+                    world_depth = mtlr_tex_create(&c); wd_w = d->width; wd_h = d->height; wd_fmt = d->format;
+                }
+                if (world_depth && d) {
+                    int r4[4] = {0, 0, (int)d->width, (int)d->height};
+                    mtlr_copy(zs->tex, r4, world_depth, r4, 0);
+                    world_depth_frame = frames;
+                    world_vp_ok = rt_game_view_proj(world_vp);
+                    world_cam_ok = rt_game_camera(world_pos, world_cam);
+                }
+            }
+        }
         if (f) mtlr_clear(f, col, z, (uint8_t)stencil);
         return S_OK;
     }
@@ -1301,7 +1361,14 @@ struct Device : Obj<DefDevice9> {
           if (const char *dir = getenv("RT_SHOT_DIR"); dir && frames % 60 == 0) {
               char p[1100]; snprintf(p, sizeof p, "%s/taa.cfg", dir);
               if (FILE *f = fopen(p, "r")) { int a = -1, b = -1; char l[128] = "";
-                  if (fgets(l, sizeof l, f)) { const char *t = strstr(l, "taa="), *j = strstr(l, "jitter="); if (t) a = atoi(t + 4); if (j) b = atoi(j + 7); }
+                  if (fgets(l, sizeof l, f)) { const char *t = strstr(l, "taa="), *j = strstr(l, "jitter="); if (t) a = atoi(t + 4); if (j) b = atoi(j + 7);
+                      const char *sx = strstr(l, "jx="), *sy = strstr(l, "jy="), *mj = strstr(l, "mvjit="), *wc = strstr(l, "worldcam=");
+                      if (wc) taa_world_cam = atoi(wc + 9);
+                      if (const char *cl = strstr(l, "camlag=")) taa_camlag = atoi(cl + 7);
+                      if (const char *mb = strstr(l, "mipbias=")) { float v = (float)atof(mb + 8); if (v != taa_mipbias) { taa_mipbias = v; dirty_samplers = ~0u; rt_log("[d3dm] taa.cfg: extra mip bias %g", v); } }
+                      if (const char *af = strstr(l, "af=")) { int v = atoi(af + 3); if (v != force_af) { force_af = v; dirty_samplers = ~0u; rt_log("[d3dm] taa.cfg: forced anisotropic filtering %dx", v); } }
+                      if (const char *ms = strstr(l, "mvsign=")) { float v = (float)atoi(ms + 7); if (v != mtlr_mv_sign) { mtlr_mv_sign = v; rt_log("[d3dm] taa.cfg: motion vector sign %g", v); } }
+                      if (sx) taa_sx = atoi(sx + 3); if (sy) taa_sy = atoi(sy + 3); if (mj) taa_mvjit = atoi(mj + 6); }
                   fclose(f);
                   if (a >= 0 && off != !a) { off = !a; rt_log("[d3dm] taa.cfg: temporal %s", a ? "on" : "off"); }
                   if (b >= 0 && nojit != !b) { nojit = !b; rt_log("[d3dm] taa.cfg: jitter %s", b ? "on" : "off"); } }
@@ -1438,6 +1505,11 @@ HRESULT Texture::unlock(uint32_t face, uint32_t l) {
 // The game's camera for temporal upscaling: its world-to-clip matrix (row-major, clip = M (x, y, z, 1), D3D clip
 // space: depth z/w in 0..1), this frame's, unjittered. A game that can't tell returns 0 (spatial upscaling then).
 extern "C" __attribute__((weak)) int rt_game_view_proj(float m[16]) { (void)m; return 0; }
+// The game's camera as a frame: position (world), dir, up and right (unit vectors), and its frustum (left, right,
+// top, bottom at distance 1, near, far) such that clip x = (2 x - (r + l) d) / (r - l) of view coordinates (x right,
+// y up, d along dir), D3D depth f (d - n) / ((f - n) d). Motion vectors come from it when the game gives it (more
+// precise than inverting rt_game_view_proj's matrix); 0: not available.
+extern "C" __attribute__((weak)) int rt_game_camera(double pos[3], float cam[15]) { (void)pos; (void)cam; return 0; }
 static bool inverse4(const double a[16], double o[16]) {   // Gauss-Jordan, row-major
     double m[4][8];
     for (int r = 0; r < 4; r++) for (int c = 0; c < 8; c++) m[r][c] = c < 4 ? a[r * 4 + c] : (c - 4 == r ? 1.0 : 0.0);
@@ -1455,22 +1527,66 @@ static bool inverse4(const double a[16], double o[16]) {   // Gauss-Jordan, row-
 // computed in double: world coordinates are large), else spatial
 MtlTex Device::upscale_scene(Texture *x) {
     float mf[16]; double cur[16], inv[16];
-    if (!taa || !scene_depth || !rt_game_view_proj(mf)) { have_prev = false; return mtlr_scene_upscale(x->tex, x->w, x->h, 0, nullptr, 0, 0, 1); }
+    bool fp_frame = world_depth && world_depth_frame == frames;
+    if (taa && scene_depth && fp_frame && world_vp_ok && taa_world_cam) {
+        float late[16];
+        static int n; if (n < 3 && rt_game_view_proj(late)) {
+            bool same = !memcmp(late, world_vp, sizeof late); n++;
+            rt_log("[d3dm] temporal: camera at the world's depth clear vs at the upscale: %s (row 2 %g %g %g %g / %g %g %g %g; row 3 w %g / %g)",
+                   same ? "same" : "DIFFERENT", world_vp[8], world_vp[9], world_vp[10], world_vp[11], late[8], late[9], late[10], late[11], world_vp[15], late[15]);
+        }
+        memcpy(mf, world_vp, sizeof mf);
+    } else if (!taa || !scene_depth || !rt_game_view_proj(mf)) { have_prev = false; return mtlr_scene_upscale(x->tex, x->w, x->h, 0, 0, nullptr, 0, 0, 1); }
     for (int i = 0; i < 16; i++) cur[i] = mf[i];
     bool reset = !have_prev || frames != prev_frame + 1 || !inverse4(cur, inv);
     double r[16] = {}; float rf[16];
     if (!reset) for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) for (int k = 0; k < 4; k++) r[i * 4 + j] += prev_vp[i * 4 + k] * inv[k * 4 + j];
     else for (int i = 0; i < 16; i++) r[i] = i % 5 == 0 ? 1.0 : 0.0;
-    if (!reset) {   // a cut: the screen's centre at mid depth lands far away
-        double c[4] = {r[3] + r[2] * 0.5, r[7] + r[6] * 0.5, 0, r[15] + r[14] * 0.5};
+    // a cut (a load, a teleport, a camera switch) is detected below from the camera's own motion when the game gives
+    // its frame; without it, from the matrix: the screen's centre at a far depth (0.9999: hundreds of units away; depth
+    // 0.5 is a couple of near planes out, which ordinary walking moved across the screen: half the frames reset)
+    if (!reset && !world_cam_ok) {
+        double c[4] = {r[3] + r[2] * 0.9999, r[7] + r[6] * 0.9999, 0, r[15] + r[14] * 0.9999};
         if (fabs(c[3]) < 1e-9 || fabs(c[0] / c[3]) > 0.5 || fabs(c[1] / c[3]) > 0.5) reset = true;
     }
     for (int i = 0; i < 16; i++) { rf[i] = (float)r[i]; prev_vp[i] = cur[i]; }
     have_prev = true; prev_frame = frames;
     static int n; if (n++ < 2) rt_log("[d3dm] temporal upscaling: jitter %.3f, %.3f%s", jit_x, jit_y, reset ? " (reset)" : "");
-    static int sx = 0, sy = 0;
-    if (!sx) { const char *e = getenv("RT_TAA_JX"); sx = e ? atoi(e) : 1; e = getenv("RT_TAA_JY"); sy = e ? atoi(e) : 1; }
-    return mtlr_scene_upscale(x->tex, x->w, x->h, scene_depth, rf, (float)sx * jit_x, (float)sy * jit_y, reset);
+    static int env = 0;
+    if (!env) { env = 1; if (const char *e = getenv("RT_TAA_JX")) taa_sx = atoi(e); if (const char *e = getenv("RT_TAA_JY")) taa_sy = atoi(e); }
+    int sx = taa_sx, sy = taa_sy;
+    mvj_x = taa_mvjit ? jit_x : 0; mvj_y = taa_mvjit ? jit_y : 0;
+    bool fp = fp_frame;   // this frame cleared the world's depth for a first-person pass
+    {   // debugging: what each frame's upscale had, every 300 frames
+        static int nf, nreset, nfp, ncam, nnew; static uint64_t last_f;
+        nf++; nreset += reset; nfp += fp; ncam += world_cam_ok; nnew += frames != last_f + 1; last_f = frames;
+        if (nf == 3000) { rt_log("[d3dm] temporal, last 3000 upscales: %d resets, %d with the world depth saved, %d with its camera, %d not the next frame", nreset, nfp, ncam, nnew); nf = nreset = nfp = ncam = nnew = 0; }
+    }
+    // motion vectors from the camera's frame (this frame's as the world was drawn, and last frame's)
+    double cpos[3]; float ccam[15]; static float mc[33];
+    bool cam_ok = fp && world_cam_ok ? (memcpy(cpos, world_pos, sizeof cpos), memcpy(ccam, world_cam, sizeof ccam), true) : rt_game_camera(cpos, ccam);
+    mtlr_motion_cam = nullptr;
+    if (cam_ok && have_prev_cam) {   // a cut: the camera jumped (150+ units) or turned (45+ degrees) in one frame
+        double dx = cpos[0] - prev_pos[0], dy = cpos[1] - prev_pos[1], dz = cpos[2] - prev_pos[2];
+        float dd = ccam[0] * prev_cam[0] + ccam[1] * prev_cam[1] + ccam[2] * prev_cam[2];
+        if (dx * dx + dy * dy + dz * dz > 150.0 * 150.0 || dd < 0.7f) reset = true;
+    }
+    if (cam_ok && taa_world_cam) {
+        if (taa_camlag && have_prev_cam && have_prev2_cam && !reset) {   // the camera as read a frame late: last frame's for this one
+            memcpy(mc, prev_cam, sizeof prev_cam); memcpy(mc + 15, prev2_cam, sizeof prev2_cam);
+            for (int i = 0; i < 3; i++) mc[30 + i] = (float)(prev_pos[i] - prev2_pos[i]);
+            mtlr_motion_cam = mc;
+        } else if (have_prev_cam && !reset) {
+            memcpy(mc, ccam, sizeof ccam); memcpy(mc + 15, prev_cam, sizeof prev_cam);
+            for (int i = 0; i < 3; i++) mc[30 + i] = (float)(cpos[i] - prev_pos[i]);   // this camera's offset from the last
+            mtlr_motion_cam = mc;
+        }
+        if (have_prev_cam) { memcpy(prev2_pos, prev_pos, sizeof prev_pos); memcpy(prev2_cam, prev_cam, sizeof prev_cam); have_prev2_cam = true; }
+        memcpy(prev_pos, cpos, sizeof cpos); memcpy(prev_cam, ccam, sizeof ccam); have_prev_cam = true;
+        { static int last = -1; if (last != taa_camlag) { last = taa_camlag; rt_log("[d3dm] temporal: camera lag %d", taa_camlag); } }
+        static int n; if (n++ < 2) rt_log("[d3dm] temporal: motion vectors from the camera's frame (near %g, far %g)", ccam[13], ccam[14]);
+    } else have_prev_cam = false;
+    return mtlr_scene_upscale(x->tex, x->w, x->h, fp ? world_depth : scene_depth, fp ? scene_depth : 0, rf, (float)sx * jit_x, (float)sy * jit_y, reset);
 }
 
 // ---------------- IDirect3D9 ----------------
@@ -1670,6 +1786,7 @@ HRESULT Device::setup_output(D3DPRESENT_PARAMETERS *p) {
     backbuf->usage = D3DUSAGE_RENDERTARGET;   // not owned: mtl_render's back buffer
     if (msbuf) { msbuf->Release(); msbuf = nullptr; }
     // the render scale; the back buffer's own surfaces (multisampled buffer, auto depth) stay full size
+    if (force_af < 0) { const char *e = getenv("RT_FORCE_AF"); force_af = e ? atoi(e) : 0; if ((e = getenv("RT_TAA_MIPBIAS"))) taa_mipbias = (float)atof(e); }
     { const char *e = getenv("RT_RENDER_SCALE"); float k = e ? (float)atof(e) : 1.f; rscale = 1.f;
       float want = k >= 0.5f && k < 1.f ? k : 1.f;
       if (want < 1.f) rt_log("[d3dm] render scale %.2f: the scene renders at %ux%u", want, (unsigned)lroundf(p->BackBufferWidth * want), (unsigned)lroundf(p->BackBufferHeight * want));

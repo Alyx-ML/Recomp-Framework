@@ -39,7 +39,8 @@ MtlTex mtlr_tex_create(const MtlTexDesc *d);
 // render scale: the scene texture src upscaled to ow x oh (MetalFX); 0: not upscaled (sample src as is). Temporal
 // with depth and reproj (row-major 4x4: last frame's clip position from this frame's NDC x, y and depth); jx, jy:
 // the jitter this frame was rendered with (input pixels); reset: no usable history
-MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, const float reproj[16], float jx, float jy, int reset);
+// fp_depth: the final depth when depth holds the world before a mid-frame depth clear (0: none)
+MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, MtlTex fp_depth, const float reproj[16], float jx, float jy, int reset);
 void mtlr_tex_destroy(MtlTex t);
 const MtlTexDesc *mtlr_tex_desc(MtlTex t);
 // rows of a mip level (face for cubes, slice range for volumes) from host memory; pitch = bytes per row (per block

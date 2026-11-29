@@ -173,7 +173,15 @@ static int size_class(uint32_t n) {
     while (s < n) { s <<= 1; k++; }
     return k < NCLASS ? k : -1;
 }
+// gheap.c: the mimalloc heap, tried first
+int gheap_on(void); int gheap_owns(uint32_t p); uint32_t gheap_malloc(uint32_t n); void gheap_free(uint32_t p);
+uint32_t gheap_size(uint32_t p); uint32_t gheap_realloc(uint32_t p, uint32_t n);
+static uint32_t cls_malloc(uint32_t n);
 uint32_t gmalloc(uint32_t n) {
+    if (gheap_on()) { uint32_t p = gheap_malloc(n); if (p) return p; }
+    return cls_malloc(n);
+}
+static uint32_t cls_malloc(uint32_t n) {
     int k = size_class(n);
     if (k < 0 || class_size(k) > 256 * 1024) {
         uint32_t a = gvm_alloc(0, n + 16, 1, 4);
@@ -199,9 +207,10 @@ uint32_t gmalloc(uint32_t n) {
     wrs32(p - 8, (uint32_t)k); wrs32(p - 4, n);
     return p;
 }
-uint32_t gmsize(uint32_t p) { return p ? rds32(p - 4) : 0; }
+uint32_t gmsize(uint32_t p) { return !p ? 0 : gheap_owns(p) ? gheap_size(p) : rds32(p - 4); }
 void gfree(uint32_t p) {
     if (!p) return;
+    if (gheap_owns(p)) { gheap_free(p); return; }
     uint32_t k = rds32(p - 8);
     if (k == 0xFFFF) { gvm_free(p - 16); return; }
     if (k >= NCLASS) { rt_log("[heap] free of bad pointer 0x%x", p); return; }
@@ -219,8 +228,9 @@ uint32_t gcalloc(uint32_t n, uint32_t sz) {
 uint32_t grealloc(uint32_t p, uint32_t n) {
     if (!p) return gmalloc(n);
     if (!n) { gfree(p); return 0; }
+    if (gheap_owns(p)) { uint32_t q = gheap_realloc(p, n); if (q) return q; }
     uint32_t old = gmsize(p);
-    uint32_t k = rds32(p - 8);
+    uint32_t k = gheap_owns(p) ? 0xFFFFFFFFu : rds32(p - 8);
     if (k < NCLASS && n <= class_size((int)k)) { wrs32(p - 4, n); return p; }
     uint32_t q = gmalloc(n);
     if (!q) return 0;

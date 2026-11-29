@@ -85,7 +85,7 @@ $(BUILD)/libmodules.a: $(MOD_OBJ)
 
 # WMV = 0: no Windows Media Format SDK (wmvcore.c) and so no FFmpeg, for a game that plays no WMV/ASF video
 WMV ?= 1
-W32_RT_C ?= rt32.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c d3dx9.c mmio.c $(if $(filter 1,$(WMV)),wmvcore.c) xaudio2_9.c dsound.c winsock.c stubs32.c
+W32_RT_C ?= rt32.c gheap.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c d3dx9.c mmio.c $(if $(filter 1,$(WMV)),wmvcore.c) xaudio2_9.c dsound.c winsock.c stubs32.c
 W32_RT_M ?= cocoa32.m mtl_render.m wininet.m dshow.m
 # the Direct3D 9 backend: dxvk (default) runs the game's D3D9 calls on DXVK + KosmicKrisp through the d3d9 bridge, for
 # prototyping (RT_D3D9=metal switches to d3d9_metal.cpp at run time); metal builds only Direct3D 9 on Metal (no DXVK or
@@ -114,6 +114,15 @@ RT_OBJ  += $(BUILD)/w32/gamepad.o
 $(BUILD)/w32/gamepad.o: $(FW)/runtime/gamepad.m
 	@mkdir -p $(dir $@)
 	$(CC) -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -fobjc-arc -I$(FW)/runtime -c $< -o $@
+# the guest heap's allocator: mimalloc (third_party/mimalloc, MIT), one translation unit, not overriding the host's malloc
+MIMALLOC = $(FW)/third_party/mimalloc
+RT_OBJ  += $(BUILD)/w32/mimalloc.o
+$(BUILD)/w32/mimalloc.o: $(MIMALLOC)/src/static.c
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -DNDEBUG -DMI_DEBUG=0 -w -I$(MIMALLOC)/include -c $< -o $@
+$(BUILD)/w32/gheap.o: $(W32)/runtime/gheap.c $(W32_HDR)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -I$(MIMALLOC)/include -c $< -o $@
 GAME_OBJ = $(patsubst %.c,$(BUILD)/game/%.o,$(patsubst %.m,$(BUILD)/game/%.o,$(GAME_SRC)))
 $(BUILD)/w32/%.o: $(W32)/runtime/%.c $(W32_HDR)
 	@mkdir -p $(dir $@)
