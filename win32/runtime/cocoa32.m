@@ -95,6 +95,9 @@ int rt_cocoa_mouse_grabbed(void) { return cursor_count < 0 || cursor_null || cur
     hud_apply(l);
     l.device = rt_metal_device();
     l.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    // the game's colors are sRGB (D3D9-era content): tagged so, macOS converts them for the display. Untagged, they
+    // were taken as the display's own color space: on a wide-gamut (P3, HDR) display, oversaturated
+    { CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); l.colorspace = cs; CGColorSpaceRelease(cs); }
     l.framebufferOnly = NO;
     l.maximumDrawableCount = 3;
     l.contentsGravity = kCAGravityResizeAspect;   // fullscreen / resized: scale the game's frame, keep its aspect

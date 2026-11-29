@@ -508,6 +508,9 @@ void mtlr_set_window(uint32_t hwnd, int w, int h) {
     rt_log("[mtl] output %dx%d on window %08x: layer %p%s", w, h, hwnd, (__bridge void *)layer, mtlr_shadow() ? " (shadow)" : "");
     if (!layer) rt_log("[mtl] no Metal layer for window %08x: nothing will be shown", hwnd);
     layer.device = dev; layer.pixelFormat = MTLPixelFormatBGRA8Unorm; layer.framebufferOnly = NO;
+    // the game's colors are sRGB (D3D9-era content): tagged so, macOS converts them for the display. Untagged, they
+    // were taken as the display's own color space: on a wide-gamut (P3, HDR) display, oversaturated
+    { CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); layer.colorspace = cs; CGColorSpaceRelease(cs); }
     layer.drawableSize = CGSizeMake(w, h);
     MtlTexDesc d = {MTLR_TEX_2D, 1, 1, MTLR_USE_TARGET | MTLR_USE_SAMPLE, 0, MTLPixelFormatBGRA8Unorm, (uint32_t)w, (uint32_t)h, 1};
     if (backbuf) mtlr_tex_destroy(backbuf);
