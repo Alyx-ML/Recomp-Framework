@@ -714,6 +714,113 @@ static int fx_scale(id<MTLTexture> dst, id<MTLTexture> src) {
     else { id<MTLBlitCommandEncoder> e = [cmd blitCommandEncoder]; [e copyFromTexture:fx_out toTexture:dst]; [e endEncoding]; }
     return 1;
 }
+// Scene upscaling (render scale, d3d9_metal.cpp): the scene, rendered small, enlarged with MetalFX into a full-size
+// texture the game's own full-screen draw then samples, before the HUD is drawn over it: the 3D image upscaled, the
+// HUD and menus drawn sharp at full size. Temporal (MTLFXTemporalScaler) when the game gives its camera: the scene
+// is jittered by a sub-pixel offset each frame (d3d9_metal.cpp, through the viewport), and motion vectors come from
+// the depth buffer reprojected by the camera's motion (reproj: last frame's clip from this frame's). Otherwise spatial
+// (MTLFXSpatialScaler). RT_SCENE_FX=0: the game's plain bilinear stretch instead.
+static id<MTLFXSpatialScaler> sfx; static id<MTLFXTemporalScaler> tfx;
+static MtlTex sfx_out; static id<MTLTexture> tfx_motion; static id<MTLComputePipelineState> motion_pso;
+static uint32_t sfx_iw, sfx_ih, sfx_ow, sfx_oh; static MTLPixelFormat sfx_fmt, sfx_dfmt; static int sfx_temporal = -1;
+static const char *motion_src =
+    "#include <metal_stdlib>\n using namespace metal;\n"
+    "kernel void motion(depth2d<float, access::read> dep [[texture(0)]], texture2d<half, access::write> mv [[texture(1)]],\n"
+    "                   constant float4x4 &reproj [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    uint w = mv.get_width(), h = mv.get_height(); if (p.x >= w || p.y >= h) return;\n"
+    "    float2 uv = (float2(p) + 0.5) / float2(w, h);\n"
+    "    float d = dep.read(uint2(float2(p) * float2(dep.get_width(), dep.get_height()) / float2(w, h)));\n"
+    "    float4 c = reproj * float4(uv.x * 2 - 1, 1 - uv.y * 2, d, 1);\n"
+    "    float2 prev = c.w > 1e-6 ? float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5) : uv;\n"
+    "    mv.write(half4(half2(prev - uv), 0, 0), p);\n"
+    "}\n";
+static void scr_read(MtlTex t);
+MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, const float reproj[16], float jx, float jy, int reset) {
+    static int on = -1; if (on < 0) { const char *e = getenv("RT_SCENE_FX"); on = !(e && *e == '0'); }
+    Tex *a = tget(src), *z = tget(depth);
+    if (!on || !active || !a || !a->tex) return 0;
+    id<MTLTexture> in = a->tex, dt = z && reproj ? z->tex : nil;
+    int temporal = dt != nil;
+    uint32_t iw = (uint32_t)in.width, ih = (uint32_t)in.height;
+    if (iw != sfx_iw || ih != sfx_ih || ow != sfx_ow || oh != sfx_oh || in.pixelFormat != sfx_fmt || temporal != sfx_temporal ||
+        (temporal && dt.pixelFormat != sfx_dfmt)) {
+        if (sfx_out) { mtlr_tex_destroy(sfx_out); sfx_out = 0; }
+        sfx = nil; tfx = nil; tfx_motion = nil; reset = 1;
+        sfx_iw = iw; sfx_ih = ih; sfx_ow = ow; sfx_oh = oh; sfx_fmt = in.pixelFormat; sfx_dfmt = dt ? dt.pixelFormat : MTLPixelFormatInvalid; sfx_temporal = temporal;
+        MTLTextureUsage out_usage = 0;
+        if (temporal) {
+            MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
+            d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = ow; d.outputHeight = oh;
+            d.colorTextureFormat = in.pixelFormat; d.outputTextureFormat = in.pixelFormat;
+            d.depthTextureFormat = dt.pixelFormat; d.motionTextureFormat = MTLPixelFormatRG16Float;
+            d.autoExposureEnabled = NO;
+            tfx = [d newTemporalScalerWithDevice:dev];
+            if (tfx) {
+                out_usage = tfx.outputTextureUsage;
+                MTLTextureDescriptor *m = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:iw height:ih mipmapped:NO];
+                m.usage = tfx.motionTextureUsage | MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead; m.storageMode = MTLStorageModePrivate;
+                tfx_motion = [dev newTextureWithDescriptor:m];
+                if (!motion_pso) {
+                    NSError *err = nil;
+                    id<MTLLibrary> l = [dev newLibraryWithSource:@(motion_src) options:nil error:&err];
+                    id<MTLFunction> f = [l newFunctionWithName:@"motion"];
+                    motion_pso = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+                    if (!motion_pso) rt_log("[mtl] motion vector kernel: %s", err.localizedDescription.UTF8String);
+                }
+                if (!tfx_motion || !motion_pso) tfx = nil;
+            }
+        }
+        if (!tfx) {
+            MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
+            d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = ow; d.outputHeight = oh;
+            d.colorTextureFormat = in.pixelFormat; d.outputTextureFormat = in.pixelFormat;
+            d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+            sfx = [d newSpatialScalerWithDevice:dev];
+            if (sfx) out_usage = sfx.outputTextureUsage;
+        }
+        if (tfx || sfx) {
+            MtlTexDesc td; memset(&td, 0, sizeof td);
+            td.type = MTLR_TEX_2D; td.levels = 1; td.samples = 1; td.usage = MTLR_USE_SAMPLE | MTLR_USE_TARGET;
+            td.format = (uint32_t)in.pixelFormat; td.width = ow; td.height = oh; td.depth = 1;
+            sfx_out = mtlr_tex_create(&td);
+            Tex *o = tget(sfx_out);
+            if (o) {   // MetalFX writes its output: the texture again, with the usage it asks for
+                MTLTextureDescriptor *x = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:in.pixelFormat width:ow height:oh mipmapped:NO];
+                x.usage = out_usage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+                x.storageMode = MTLStorageModePrivate;
+                id<MTLTexture> t = [dev newTextureWithDescriptor:x];
+                if (t) { o->tex = t; o->sample = t; o->srgb = nil; o->target_srgb = nil; }
+            }
+        }
+        rt_log("[mtl] scene upscaling %ux%u -> %ux%u: %s", iw, ih, ow, oh, tfx ? "MetalFX temporal" : sfx ? "MetalFX spatial" : "not available (bilinear)");
+    }
+    if ((!sfx && !tfx) || !sfx_out) return 0;
+    pend_flush(src); pend_flush(sfx_out); scr_read(src);
+    if (tfx) { pend_flush(depth); scr_read(depth); }
+    ensure_cmd(); end_encoder(); flush_uploads(cmd);
+    id<MTLTexture> out = tget(sfx_out)->tex;
+    if (tfx) {
+        float m[16]; memcpy(m, reproj, sizeof m);   // row-major (clip = M p); Metal's float4x4 is column-major
+        simd_float4x4 r = {{{m[0], m[4], m[8], m[12]}, {m[1], m[5], m[9], m[13]}, {m[2], m[6], m[10], m[14]}, {m[3], m[7], m[11], m[15]}}};
+        id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
+        [ce setComputePipelineState:motion_pso];
+        [ce setTexture:dt atIndex:0]; [ce setTexture:tfx_motion atIndex:1];
+        [ce setBytes:&r length:sizeof r atIndex:0];
+        [ce dispatchThreads:MTLSizeMake(iw, ih, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce endEncoding];
+        tfx.colorTexture = in; tfx.depthTexture = dt; tfx.motionTexture = tfx_motion; tfx.outputTexture = out;
+        tfx.inputContentWidth = iw; tfx.inputContentHeight = ih;
+        tfx.motionVectorScaleX = (float)iw; tfx.motionVectorScaleY = (float)ih;
+        tfx.jitterOffsetX = jx; tfx.jitterOffsetY = jy;
+        tfx.depthReversed = NO;
+        tfx.reset = reset ? YES : NO;
+        [tfx encodeToCommandBuffer:cmd];
+    } else {
+        sfx.colorTexture = in; sfx.outputTexture = out;
+        [sfx encodeToCommandBuffer:cmd];
+    }
+    return sfx_out;
+}
 // fences: a GPU sync point the CPU can poll (D3D event queries). Command buffers are numbered as committed.
 static uint64_t committed_seq, completed_seq;
 static pthread_mutex_t gpu_mu = PTHREAD_MUTEX_INITIALIZER; static double gpu_ms;   // GPU time of completed command buffers
@@ -1949,9 +2056,9 @@ void mtlr_draw_indexed(int prim, uint32_t first, uint32_t count, int32_t base, u
     if (t0) draw_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
 }
 
-static id<MTLRenderPipelineState> clear_pso_for(void) {
+static id<MTLRenderPipelineState> clear_pso_for(int write_color) {
     static Map m;
-    uint32_t key[6] = {0};
+    uint32_t key[7] = {0}; key[6] = (uint32_t)write_color;
     for (int i = 0; i < 4; i++) { Tex *x = tget(st.color[i].tex); key[i] = x ? (uint32_t)target_view(&st.color[i], x).pixelFormat : 0; }
     Tex *dx = tget(st.depth.tex); key[4] = dx ? (uint32_t)dx->tex.pixelFormat : 0;
     Tex *any = tget(st.color[0].tex) ? tget(st.color[0].tex) : dx; key[5] = any ? any->d.samples : 1;
@@ -1960,7 +2067,10 @@ static id<MTLRenderPipelineState> clear_pso_for(void) {
     if (p) return p;
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [builtin newFunctionWithName:@"clear_vs"]; d.fragmentFunction = [builtin newFunctionWithName:@"clear_ps"];
-    for (int i = 0; i < 4; i++) d.colorAttachments[i].pixelFormat = (MTLPixelFormat)key[i];
+    for (int i = 0; i < 4; i++) {
+        d.colorAttachments[i].pixelFormat = (MTLPixelFormat)key[i];
+        if (!write_color) d.colorAttachments[i].writeMask = MTLColorWriteMaskNone;   // depth/stencil only
+    }
     d.depthAttachmentPixelFormat = (MTLPixelFormat)key[4];
     if (key[4] == MTLPixelFormatDepth32Float_Stencil8) d.stencilAttachmentPixelFormat = (MTLPixelFormat)key[4];
     d.rasterSampleCount = key[5] ? key[5] : 1;
@@ -1972,7 +2082,8 @@ void mtlr_clear(int flags, const float color[4], float depth, uint8_t stencil) {
     if (!active || dry) return;
     uint32_t w, h; target_size(&w, &h);
     MTLViewport v = st.vp;
-    int full = v.originX - 0.5 <= 0 && v.originY - 0.5 <= 0 && v.originX - 0.5 + v.width >= w && v.originY - 0.5 + v.height >= h;
+    // the whole target, give or take a sub-pixel offset (temporal upscaling's jitter moves the scene's viewport)
+    int full = v.originX - 0.5 < 1 && v.originY - 0.5 < 1 && v.originX - 0.5 + v.width > w - 1 && v.originY - 0.5 + v.height > h - 1;
     int open = enc && !st.targets_dirty && !memcmp(enc_color, st.color, sizeof enc_color) && !memcmp(&enc_depth, &st.depth, sizeof enc_depth);
     if (!open && !getenv_cached_noclear_defer()) {   // no pass on these targets: record it (deferred clears)
         Pend q; memset(&q, 0, sizeof q);
@@ -2010,7 +2121,7 @@ void mtlr_clear(int flags, const float color[4], float depth, uint8_t stencil) {
     }
     MtlBlend saved[4]; memcpy(saved, st.blend, sizeof saved);
     { int v = ec.vis; ec_reset(); ec.vis = v; }   // this quad sets its own state
-    [enc setRenderPipelineState:clear_pso_for()];
+    [enc setRenderPipelineState:clear_pso_for((flags & MTLR_CLEAR_COLOR) != 0)];
     MtlDepthStencil ds = {0};
     ds.depth_test = (flags & MTLR_CLEAR_DEPTH) != 0; ds.depth_write = ds.depth_test; ds.depth_func = MTLCompareFunctionAlways;
     if (flags & MTLR_CLEAR_STENCIL) { ds.stencil = 1; ds.front = ds.back = (MtlStencilFace){MTLStencilOperationReplace, MTLStencilOperationReplace, MTLStencilOperationReplace, MTLCompareFunctionAlways}; ds.read_mask = ds.write_mask = 0xFF; }
@@ -2025,12 +2136,7 @@ void mtlr_clear(int flags, const float color[4], float depth, uint8_t stencil) {
     float c[4] = {color ? color[0] : 0, color ? color[1] : 0, color ? color[2] : 0, color ? color[3] : 0};
     [enc setVertexBytes:&z length:4 atIndex:0];
     [enc setFragmentBytes:c length:16 atIndex:0];
-    if (flags & MTLR_CLEAR_COLOR) [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    else {
-        // depth/stencil only: no color writes (the clear pipeline writes all color targets) -> skip color via a
-        // zero-size write is not possible per draw, so fall back to a full-pass clear when color must survive
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    }
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];   // depth/stencil only: color writes masked off
     (void)saved;
 }
 

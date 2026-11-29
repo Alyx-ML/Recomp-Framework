@@ -436,6 +436,7 @@ struct Query : Obj<DefQuery9> {
 };
 
 // ---------------- the device ----------------
+extern "C" int rt_game_view_proj(float m[16]);   // the game's camera (temporal upscaling; weak default below)
 struct Direct3D;
 struct Device : Obj<DefDevice9> {
     Direct3D *d3d; uint32_t hwnd = 0; D3DPRESENT_PARAMETERS pp{}; D3DDEVICE_CREATION_PARAMETERS cp{};
@@ -452,6 +453,13 @@ struct Device : Obj<DefDevice9> {
     // their full size. The back buffer stays full size, so whatever is drawn straight into it (the HUD, menus) stays
     // sharp. The scene reaches the back buffer through a full-screen draw sampling a scaled target: the upscale.
     float rscale = 1.f, scale_pending = 1.f;
+    MtlTex up_src = 0, up_out = 0; uint64_t up_frame = ~0ull;   // this frame's upscaled scene (mtlr_scene_upscale)
+    // temporal upscaling: the game's camera (rt_game_view_proj), the jitter this frame's scene is drawn with (through
+    // the viewport, on draws into scaled targets with a depth buffer: the scene, not full-screen post passes) and the
+    // depth buffer those draws used
+    bool taa = false; float jit_x = 0, jit_y = 0; MtlTex scene_depth = 0;
+    double prev_vp[16] = {}; bool have_prev = false; uint64_t prev_frame = 0;
+    MtlTex upscale_scene(Texture *x);
     bool scaled_size(uint32_t w, uint32_t h, DWORD usage, uint32_t *pw, uint32_t *ph) const {
         *pw = w; *ph = h;
         if (rscale >= 1.f || !(usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) || w != pp.BackBufferWidth || h != pp.BackBufferHeight) return false;
@@ -466,7 +474,12 @@ struct Device : Obj<DefDevice9> {
     }
     void apply_viewport() {
         float kx, ky; target_scale(&kx, &ky);
-        mtlr_set_viewport((float)vp.X * kx, (float)vp.Y * ky, (float)vp.Width * kx, (float)vp.Height * ky, vp.MinZ, vp.MaxZ);
+        float jx = 0, jy = 0;
+        if (taa && kx < 1.f) {   // a scaled target: the scene (with a depth buffer) is jittered
+            const Surface *z = depth_for_targets();
+            if (z && z->scaled) { jx = jit_x; jy = jit_y; scene_depth = z->tex; }
+        }
+        mtlr_set_viewport((float)vp.X * kx + jx, (float)vp.Y * ky + jy, (float)vp.Width * kx, (float)vp.Height * ky, vp.MinZ, vp.MaxZ);
     }
     // render scale: a scaled color target with a full-size depth surface (or the other way round) can't share a
     // pass; such a pair gets the depth surface's twin at the color target's scale (Fallout: New Vegas draws the
@@ -606,6 +619,7 @@ struct Device : Obj<DefDevice9> {
             if (Surface *z = depth_for_targets()) d = MtlTarget{z->tex, (uint8_t)z->face, (uint8_t)z->level, 0};
             mtlr_set_targets(c, d);
             apply_viewport(); dirty_scissor = true;   // scaled targets or not: the viewport and scissor follow
+            if (rscale < 1.f) dirty_samplers |= 0xFFFFu;   // and whether a scaled texture is sampled upscaled
         }
         if (dirty_scissor) {
             dirty_scissor = false;
@@ -622,6 +636,12 @@ struct Device : Obj<DefDevice9> {
                 if (IDirect3DBaseTexture9 *b = textures[i]) {
                     Texture *x = b->GetType() == D3DRTYPE_CUBETEXTURE ? static_cast<CubeTexture *>(b)->t : static_cast<Texture *>(b);
                     t = x->tex; tf = &x->f;
+                    // render scale: the scene (a scaled target) sampled by a draw into the back buffer is the game
+                    // putting it on screen: the MetalFX-upscaled copy instead (made once a frame)
+                    if (x->scaled && stage == SM3_STAGE_PIXEL && rt[0] && (rt[0] == backbuf || rt[0] == msbuf)) {
+                        if (up_src != x->tex || up_frame != frames) { up_src = x->tex; up_frame = frames; up_out = upscale_scene(x); }
+                        if (up_out) t = up_out;
+                    }
                 }
                 const DWORD *s = ss[i];
                 MtlSampler m; memset(&m, 0, sizeof m);
@@ -1271,6 +1291,23 @@ struct Device : Obj<DefDevice9> {
         }
         mtlr_present(novsync || pp.PresentationInterval == D3DPRESENT_INTERVAL_IMMEDIATE ? 0 : 1);
         frames++; g_frame_no = frames;
+        // temporal upscaling: on while the scene is scaled and the game gives its camera (RT_TAA=0: off); the next
+        // frame's jitter, a Halton (2, 3) sequence of 8 sub-pixel offsets
+        { static int off = -1, nojit = 0; if (off < 0) { const char *e = getenv("RT_TAA"); off = e && *e == '0'; }
+          // debugging: "taa.cfg" in RT_SHOT_DIR ("taa=0|1 jitter=0|1"), read every 60 frames
+          if (const char *dir = getenv("RT_SHOT_DIR"); dir && frames % 60 == 0) {
+              char p[1100]; snprintf(p, sizeof p, "%s/taa.cfg", dir);
+              if (FILE *f = fopen(p, "r")) { int a = -1, b = -1; char l[128] = "";
+                  if (fgets(l, sizeof l, f)) { const char *t = strstr(l, "taa="), *j = strstr(l, "jitter="); if (t) a = atoi(t + 4); if (j) b = atoi(j + 7); }
+                  fclose(f);
+                  if (a >= 0 && off != !a) { off = !a; rt_log("[d3dm] taa.cfg: temporal %s", a ? "on" : "off"); }
+                  if (b >= 0 && nojit != !b) { nojit = !b; rt_log("[d3dm] taa.cfg: jitter %s", b ? "on" : "off"); } }
+          }
+          float m[16];
+          taa = !off && rscale < 1.f && rt_game_view_proj(m);
+          auto halton = [](uint32_t i, uint32_t b) { float f = 1, r = 0; while (i) { f /= (float)b; r += f * (float)(i % b); i /= b; } return r; };
+          uint32_t k = (uint32_t)(frames % 8) + 1;
+          jit_x = taa && !nojit ? halton(k, 2) - 0.5f : 0; jit_y = taa && !nojit ? halton(k, 3) - 0.5f : 0; }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetBackBuffer(UINT, UINT i, D3DBACKBUFFER_TYPE, IDirect3DSurface9 **out) override {
@@ -1393,6 +1430,44 @@ HRESULT Texture::unlock(uint32_t face, uint32_t l) {
         return S_OK;
     }
     return D3DERR_INVALIDCALL;
+}
+
+// The game's camera for temporal upscaling: its world-to-clip matrix (row-major, clip = M (x, y, z, 1), D3D clip
+// space: depth z/w in 0..1), this frame's, unjittered. A game that can't tell returns 0 (spatial upscaling then).
+extern "C" __attribute__((weak)) int rt_game_view_proj(float m[16]) { (void)m; return 0; }
+static bool inverse4(const double a[16], double o[16]) {   // Gauss-Jordan, row-major
+    double m[4][8];
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 8; c++) m[r][c] = c < 4 ? a[r * 4 + c] : (c - 4 == r ? 1.0 : 0.0);
+    for (int c = 0; c < 4; c++) {
+        int p = c; for (int r = c + 1; r < 4; r++) if (fabs(m[r][c]) > fabs(m[p][c])) p = r;
+        if (fabs(m[p][c]) < 1e-30) return false;
+        if (p != c) for (int k = 0; k < 8; k++) std::swap(m[p][k], m[c][k]);
+        double iv = 1.0 / m[c][c]; for (int k = 0; k < 8; k++) m[c][k] *= iv;
+        for (int r = 0; r < 4; r++) if (r != c) { double f = m[r][c]; if (f != 0) for (int k = 0; k < 8; k++) m[r][k] -= f * m[c][k]; }
+    }
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) o[r * 4 + c] = m[r][c + 4];
+    return true;
+}
+// the scene upscaled for the back buffer: temporal with the camera's motion (last frame's clip from this frame's,
+// computed in double: world coordinates are large), else spatial
+MtlTex Device::upscale_scene(Texture *x) {
+    float mf[16]; double cur[16], inv[16];
+    if (!taa || !scene_depth || !rt_game_view_proj(mf)) { have_prev = false; return mtlr_scene_upscale(x->tex, x->w, x->h, 0, nullptr, 0, 0, 1); }
+    for (int i = 0; i < 16; i++) cur[i] = mf[i];
+    bool reset = !have_prev || frames != prev_frame + 1 || !inverse4(cur, inv);
+    double r[16] = {}; float rf[16];
+    if (!reset) for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) for (int k = 0; k < 4; k++) r[i * 4 + j] += prev_vp[i * 4 + k] * inv[k * 4 + j];
+    else for (int i = 0; i < 16; i++) r[i] = i % 5 == 0 ? 1.0 : 0.0;
+    if (!reset) {   // a cut: the screen's centre at mid depth lands far away
+        double c[4] = {r[3] + r[2] * 0.5, r[7] + r[6] * 0.5, 0, r[15] + r[14] * 0.5};
+        if (fabs(c[3]) < 1e-9 || fabs(c[0] / c[3]) > 0.5 || fabs(c[1] / c[3]) > 0.5) reset = true;
+    }
+    for (int i = 0; i < 16; i++) { rf[i] = (float)r[i]; prev_vp[i] = cur[i]; }
+    have_prev = true; prev_frame = frames;
+    static int n; if (n++ < 2) rt_log("[d3dm] temporal upscaling: jitter %.3f, %.3f%s", jit_x, jit_y, reset ? " (reset)" : "");
+    static int sx = 0, sy = 0;
+    if (!sx) { const char *e = getenv("RT_TAA_JX"); sx = e ? atoi(e) : 1; e = getenv("RT_TAA_JY"); sy = e ? atoi(e) : 1; }
+    return mtlr_scene_upscale(x->tex, x->w, x->h, scene_depth, rf, (float)sx * jit_x, (float)sy * jit_y, reset);
 }
 
 // ---------------- IDirect3D9 ----------------
