@@ -123,6 +123,7 @@ static const char *fmt_name(D3DFORMAT f, char buf[8]) {
 struct Texture;
 struct Surface : Obj<DefSurface9> {
     Device *dev; IUnknown *container = nullptr;   // a texture's level (not owned: the texture owns its surfaces)
+    Texture *owner = nullptr;                     // the 2D or cube texture whose level this is (locks go to it)
     MtlTex tex = 0; D3DFORMAT format; uint32_t w, h, level = 0, face = 0, usage = 0, samples = 1; bool null_rt = false;
     bool owns = false;                            // standalone (depth surface, back buffer wrapper): destroys tex
     bool matches(REFIID r) override { return r == __uuidof(IDirect3DSurface9) || r == __uuidof(IDirect3DResource9); }
@@ -143,6 +144,9 @@ struct Surface : Obj<DefSurface9> {
         return container->QueryInterface(riid, out);
     }
     HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **out) override;
+    // a texture level's surface locks that level (Fallout: New Vegas writes its text through GetSurfaceLevel + LockRect)
+    HRESULT STDMETHODCALLTYPE LockRect(D3DLOCKED_RECT *lr, const RECT *r, DWORD flags) override;
+    HRESULT STDMETHODCALLTYPE UnlockRect() override;
 };
 
 // a lock of a 2D level: memory in the guest window (the bridge then hands it to the game without staging)
@@ -1087,11 +1091,19 @@ Surface *Texture::surface(uint32_t face, uint32_t l) {
     uint32_t k = l + face * levels;
     if (!surfaces[k]) {
         Surface *s = new Surface();
-        s->dev = dev; s->container = this; s->tex = tex; s->format = format; s->w = lw(l); s->h = lh(l); s->level = l; s->face = face;
+        s->dev = dev; s->container = this; s->owner = this; s->tex = tex; s->format = format; s->w = lw(l); s->h = lh(l); s->level = l; s->face = face;
         s->usage = usage; s->null_rt = (uint32_t)format == FCC_NULL;
         surfaces[k] = s;
     }
     return surfaces[k];
+}
+HRESULT STDMETHODCALLTYPE Surface::LockRect(D3DLOCKED_RECT *lr, const RECT *r, DWORD flags) {
+    if (!owner) return d3dm_unimpl("Surface9::LockRect (a surface that isn't a texture level)");
+    return owner->lock(face, level, lr, r, flags);
+}
+HRESULT STDMETHODCALLTYPE Surface::UnlockRect() {
+    if (!owner) return D3DERR_INVALIDCALL;
+    return owner->unlock(face, level);
 }
 // Locks that keep a level's earlier contents (glyph caches updated in place, data textures, mips copied between
 // textures by streaming) need what was written before. Small levels (up to 1 MiB) keep a CPU copy of everything
