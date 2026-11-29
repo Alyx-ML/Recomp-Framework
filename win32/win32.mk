@@ -80,14 +80,17 @@ $(BUILD)/$(MOD_GEN)/%.o: $(MOD_GEN)/%.c $(W32)/runtime/cpu32.h $(W32)/runtime/ta
 $(BUILD)/libmodules.a: $(MOD_OBJ)
 	rm -f $@; ar rcs $@ $^
 
-W32_RT_C ?= rt32.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c wmvcore.c xaudio2_9.c dsound.c winsock.c stubs32.c
-W32_RT_M ?= cocoa32.m mtl_render.m wininet.m
+# WMV = 0: no Windows Media Format SDK (wmvcore.c) and so no FFmpeg, for a game that plays no WMV/ASF video
+WMV ?= 1
+W32_RT_C ?= rt32.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c d3dx9.c $(if $(filter 1,$(WMV)),wmvcore.c) xaudio2_9.c dsound.c winsock.c stubs32.c
+W32_RT_M ?= cocoa32.m mtl_render.m wininet.m dshow.m
 # the Direct3D 9 backend: dxvk (default) runs the game's D3D9 calls on DXVK + KosmicKrisp through the d3d9 bridge, for
 # prototyping (RT_D3D9=metal switches to d3d9_metal.cpp at run time); metal builds only Direct3D 9 on Metal (no DXVK or
-# Vulkan in the build or the app; the game selects it with RT_D3D9=metal); none for a game with its own native renderer
+# Vulkan in the build or the app: d3d9_dxvk.cpp is left out and Metal is always used); none for a game with its own
+# native renderer
 D3D9_BACKEND ?= dxvk
 ifeq ($(D3D9_BACKEND),dxvk)
-W32_RT_CPP ?= d3d9_bridge.cpp d3d9_metal.cpp
+W32_RT_CPP ?= d3d9_bridge.cpp d3d9_metal.cpp d3d9_dxvk.cpp
 D3D9_LIB    = $(DXVK_LIB)
 else ifeq ($(D3D9_BACKEND),metal)
 W32_RT_CPP ?= d3d9_bridge.cpp d3d9_metal.cpp
@@ -129,7 +132,7 @@ $(BUILD)/game/%.o: %.c $(W32_HDR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 FRAMEWORKS ?= -framework CoreFoundation -framework AppKit -framework QuartzCore -framework Metal -framework MetalKit -framework MetalFX \
-              -framework AudioToolbox -framework CoreAudio -framework GameController -framework CoreHaptics
+              -framework AudioToolbox -framework AVFoundation -framework CoreAudio -framework GameController -framework CoreHaptics
 # The development binary (run straight from build/) carries an embedded Info.plist with the bundle identifier: macOS
 # keys per-app state by it, notably Metal's on-disk shader cache (<user cache dir>/<bundle id>/com.apple.metal). Without
 # one, a bare binary gets no persistent Metal cache and every run recompiles every shader (hitches all over again).
@@ -138,7 +141,7 @@ $(BUILD)/dev-Info.plist: $(MAKEFILE_LIST)
 	@mkdir -p $(BUILD)
 	@printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleName</key><string>%s</string><key>MetalHudEnabled</key><true/></dict></plist>\n' "$(BUNDLE_ID)" "$(APP_NAME)" > $@
 $(BUILD)/$(APP_NAME): $(BUILD)/libgame.a $(MOD_LIB) $(RT_OBJ) $(GAME_OBJ) $(SM3MSL_RT) $(BUILD)/dev-Info.plist
-	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(if $(MOD_LIB),-Wl$(comma)-force_load$(comma)$(MOD_LIB)) $(SM3MSL_RT) $(FFMPEG_LIBS) $(FRAMEWORKS) -lc++ -Wl$(comma)-sectcreate$(comma)__TEXT$(comma)__info_plist$(comma)$(BUILD)/dev-Info.plist -o $@
+	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(if $(MOD_LIB),-Wl$(comma)-force_load$(comma)$(MOD_LIB)) $(SM3MSL_RT) $(if $(filter 1,$(WMV)),$(FFMPEG_LIBS)) $(FRAMEWORKS) -lc++ -Wl$(comma)-sectcreate$(comma)__TEXT$(comma)__info_plist$(comma)$(BUILD)/dev-Info.plist -o $@
 boot: $(BUILD)/$(APP_NAME) $(D3D9_LIB)
 runtime: $(RT_OBJ) $(GAME_OBJ)
 

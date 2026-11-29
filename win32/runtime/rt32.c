@@ -97,6 +97,19 @@ uint32_t gvm_alloc(uint32_t addr, uint32_t size, int commit, uint32_t prot) {
     return ga;
 }
 
+// any of [addr, addr + size) already allocated or reserved (the image included): a MEM_RESERVE there fails on Windows
+int gvm_taken(uint32_t addr, uint32_t size) {
+    if (addr < VM_LO) return 1;   // below the allocator's range: the image, the PEB, nothing a reservation may get
+    uint64_t end = (uint64_t)addr + (size ? size : 1);
+    if (end > VM_HI) return 1;
+    uint32_t u0 = (addr - VM_LO) / VM_GRAN, u1 = (uint32_t)((end - VM_LO + VM_GRAN - 1) / VM_GRAN);
+    pthread_mutex_lock(&vm_mu);
+    int taken = 0;
+    for (uint32_t u = u0; u < u1 && !taken; u++) taken = vm_owner[u] != 0;
+    pthread_mutex_unlock(&vm_mu);
+    return taken;
+}
+
 int gvm_free(uint32_t addr) {
     if (addr < VM_LO || addr >= VM_HI) return 0;
     pthread_mutex_lock(&vm_mu);

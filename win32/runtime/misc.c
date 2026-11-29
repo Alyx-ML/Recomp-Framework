@@ -46,6 +46,15 @@ SHIM(ole32_CoCreateInstance, 5) {   // no COM servers: REGDB_E_CLASSNOTREG
     static const uint8_t ds[16]  = {0x46, 0xD9, 0xD4, 0x47, 0xE8, 0x62, 0xCF, 0x11, 0x93, 0xBC, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00};
     static const uint8_t ds8[16] = {0x3F, 0xCC, 0x01, 0x39, 0xB5, 0x84, 0xA4, 0x4F, 0xBA, 0x35, 0xAA, 0x81, 0x72, 0xB8, 0xA0, 0x9B};
     if (g && ARG(4) && (!memcmp(g, ds, 16) || !memcmp(g, ds8, 16))) { wr32(ARG(4), rt_dsound_create()); return 0; }
+    // CLSID_FilterGraph {e436ebb3-524f-11ce-9f53-0020af0ba770}: DirectShow (dshow.m), e.g. Fallout: New Vegas's music
+    static const uint8_t fg[16] = {0xB3, 0xEB, 0x36, 0xE4, 0x4F, 0x52, 0xCE, 0x11, 0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70};
+    if (g && ARG(4) && !memcmp(g, fg, 16)) {
+        uint32_t rt_dshow_create_graph(void);
+        uint32_t gb = rt_dshow_create_graph();
+        // hand back the interface asked for (riid = ARG(3)) through the graph's own QueryInterface
+        uint32_t vt = rd32(gb), qi = rd32(vt), a[3] = {gb, ARG(3), ARG(4)};
+        return guest_call(c, qi, 3, a);
+    }
     if (g) rt_log("[ole32] CoCreateInstance {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} from 0x%x -> not registered",
                   *(uint32_t *)g, *(uint16_t *)(g + 4), *(uint16_t *)(g + 6), g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15], rd32(c->esp));
     if (ARG(4)) wr32(ARG(4), 0);
@@ -415,3 +424,18 @@ SHIM(d3dx9_43_D3DXMatrixInverse, 3) {
     memcpy(G2H(ARG(0)), out, sizeof out);
     return ARG(0);
 }
+
+// ---- advapi32 / shell32 / comctl32 (Fallout: New Vegas) ----
+SHIM(advapi32_GetUserNameA, 2) {   // (buffer, DWORD *size in/out, counting the terminator)
+    const char *n = "Player"; uint32_t need = (uint32_t)strlen(n) + 1;
+    if (!ARG(1)) return 0;
+    if (!ARG(0) || rd32(ARG(1)) < need) { wr32(ARG(1), need); return 0; }
+    memcpy(G2H(ARG(0)), n, need); wr32(ARG(1), need); return 1;
+}
+SHIM(shell32_ShellExecuteA, 6) {   // opening a web page or file from the game: not done; > 32 would mean success
+    rt_log("[shell32] ShellExecuteA %s %s: ignored", ARG(1) ? STR(1) : "(open)", ARG(2) ? STR(2) : "");
+    return 2;   // SE_ERR_FNF
+}
+SHIM(comctl32_InitCommonControlsEx, 1) { return 1; }
+SHIM(comctl32_ImageList_LoadImageA, 7) { return 0; }
+SHIM(comctl32_ImageList_Destroy, 1) { return 1; }

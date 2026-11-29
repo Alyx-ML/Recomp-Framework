@@ -246,7 +246,7 @@ the game ships (PhysX, Ogg Vorbis, OpenSSL…) are translated as modules alongsi
 
 | Area | |
 |---|---|
-| Direct3D 9 | `d3d9_metal.cpp` + `mtl_render.m`: a Direct3D 9 device on Metal (`RT_D3D9=metal`), with SM3 shaders converted by `sm3msl` (dxbc-spirv + SPIRV-Cross) and cached as Metal libraries and a pipeline archive; or DXVK on KosmicKrisp through `d3d9_bridge.cpp` |
+| Direct3D 9 | `d3d9_metal.cpp` + `mtl_render.m`: a Direct3D 9 device on Metal (`D3D9_BACKEND=metal`, or `RT_D3D9=metal` in a DXVK build), with SM3 shaders converted by `sm3msl` (dxbc-spirv + SPIRV-Cross) and cached as Metal libraries and a pipeline archive; or DXVK on KosmicKrisp (`d3d9_dxvk.cpp`). `d3d9_bridge.cpp` turns the 32-bit guest's COM calls into either backend's |
 | Input | `user32.c` (window, cursor, capture), `dinput8.c` (buffered keyboard and mouse), `cocoa32.m` (the Cocoa host: window, fullscreen, mouse grab, Metal HUD) |
 | Audio | `dsound.c`: DirectSound 8 buffers mixed on CoreAudio |
 | Steam, network | `steam32.c` (Steamworks SDK 1.41 flat API), `winsock.c` |
@@ -255,7 +255,7 @@ Settings of the Metal renderer:
 
 | Setting | |
 |---|---|
-| `RT_D3D9=metal` | Use the Metal renderer |
+| `RT_D3D9=metal` | Use the Metal renderer (a build with DXVK; a `D3D9_BACKEND=metal` build always does) |
 | `RT_D3DM_OCCLUSION=0` | Answer every occlusion query "visible" (real queries are on by default) |
 | `RT_D3DM_OCC_WAIT_US=µs` | How long a frame may wait for occlusion results (default 1000) |
 | `RT_METAL_FRAMES=1..3` | Frames the CPU may queue ahead of the GPU (default 2) |

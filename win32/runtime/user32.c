@@ -426,3 +426,34 @@ SHIM(user32_SetDlgItemTextW, 3) { return 1; }
 SHIM(user32_ShowOwnedPopups, 2) { return 1; }
 SHIM(user32_SetRectEmpty, 1) { memset(G2H(ARG(0)), 0, 16); return 1; }
 SHIM(user32_DrawStateW, 10) { return 1; }
+
+// ---- more of user32 (Fallout: New Vegas registers its window class and dispatches its messages with the A calls) ----
+SHIM(user32_RegisterClassA, 1) {   // WNDCLASSA -> the WNDCLASSEX layout register_class reads
+    uint32_t wc = ARG(0), ex = gcalloc(1, 48);
+    wr32(ex, 48); wr32(ex + 4, rd32(wc)); wr32(ex + 8, rd32(wc + 4)); wr32(ex + 40, rd32(wc + 36));
+    uint32_t r = register_class(c, ex, 0); gfree(ex); return r;
+}
+SHIM(user32_DispatchMessageA, 1) { uint32_t m = ARG(0); return send(c, rd32(m), rd32(m + 4), rd32(m + 8), rd32(m + 12)); }
+SHIM(user32_SetWindowTextA, 2) { Wnd *w = wget(ARG(0)); if (w && ARG(1)) snprintf(w->title, sizeof w->title, "%s", STR(1)); return 1; }
+SHIM(user32_GetWindowTextA, 3) {
+    Wnd *w = wget(ARG(0)); if (!w || !ARG(1) || !ARG(2)) return 0;
+    snprintf((char *)G2H(ARG(1)), ARG(2), "%s", w->title); return (uint32_t)strlen((char *)G2H(ARG(1)));
+}
+SHIM(user32_GetWindowLongA, 2) {
+    Wnd *w = wget(ARG(0)); if (!w) return 0;
+    switch ((int32_t)ARG(1)) { case -4: return w->wndproc; case -16: return w->style; case -20: return w->exstyle; case -21: return w->userdata; default: return 0; }
+}
+SHIM(user32_GetClassLongA, 2) { return 0; }
+SHIM(user32_GetClassNameA, 3) { if (ARG(1) && ARG(2)) wr8(ARG(1), 0); return 0; }
+SHIM(user32_FindWindowA, 2) { return 0; }   // no other instance running
+SHIM(user32_EnumChildWindows, 3) { return 0; }
+SHIM(user32_GetDoubleClickTime, 0) { return 500; }
+SHIM(user32_SwapMouseButton, 1) { return 0; }   // the buttons were not swapped
+SHIM(user32_SetWindowsHookExA, 4) { return 0x60001; }
+SHIM(user32_EnumDisplayDevicesA, 4) {   // DISPLAY_DEVICEA: one adapter, attached and primary
+    if (ARG(0) || ARG(1) != 0) return 0;
+    uint32_t p = ARG(2); memset(G2H(p + 4), 0, 420);
+    snprintf((char *)G2H(p + 4), 32, "\\\\.\\DISPLAY1"); snprintf((char *)G2H(p + 36), 128, "Apple GPU");
+    wr32(p + 164, 0x5);   // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE
+    return 1;
+}

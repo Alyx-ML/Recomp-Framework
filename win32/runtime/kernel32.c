@@ -603,6 +603,9 @@ SHIM(kernel32_GetPrivateProfileStringA, 6) {
     int found = f && sec && key && ini_find(f, sec, key, v, sizeof v);
     if (f) fclose(f);
     if (!found) snprintf(v, sizeof v, "%s", def ? def : "");
+    // as Windows does: a value in matching quotes comes back without them (key="value" -> value)
+    size_t vl = strlen(v);
+    if (found && vl >= 2 && (v[0] == '"' || v[0] == '\'') && v[vl - 1] == v[0]) { memmove(v, v + 1, vl - 2); v[vl - 2] = 0; }
     if (!n) return 0;
     size_t len = strlen(v); if (len > n - 1) len = n - 1;
     memcpy(G2H(out), v, len); wr8(out + (uint32_t)len, 0);
@@ -638,7 +641,12 @@ SHIM(kernel32_WritePrivateProfileStringA, 4) {
 }
 
 // ---------------- memory ----------------
+int gvm_taken(uint32_t addr, uint32_t size);
 SHIM(kernel32_VirtualAlloc, 4) {
+    // MEM_RESERVE at a given address fails when anything is there, the exe's own image included. Fallout: New Vegas's
+    // MemoryPool::PlatformReserveHeap tries 0x1000000, 0x2000000, ... until one fails to be taken; accepting
+    // 0x1000000 put its pools inside the 16 MiB image's .rdata
+    if (ARG(0) && (ARG(2) & 0x2000) && gvm_taken(ARG(0), ARG(1))) { LAST_ERROR = 487; return 0; }   // ERROR_INVALID_ADDRESS
     uint32_t a = gvm_alloc(ARG(0), ARG(1), (ARG(2) & 0x1000) != 0, ARG(3));
     if (!a) LAST_ERROR = 8;   // ERROR_NOT_ENOUGH_MEMORY
     return a;
@@ -776,7 +784,15 @@ SHIM(kernel32_SetErrorMode, 1) { return 0; }
 SHIM(kernel32_SetCriticalSectionSpinCount, 2) { return 0; }
 SHIM(kernel32_SetThreadAffinityMask, 2) { return 1; }
 SHIM(kernel32_GetStdHandle, 1) { return 0xFFFFFFFFu; }   // no console: INVALID_HANDLE_VALUE
-SHIM(kernel32_GetFileType, 1) { return 0; }              // FILE_TYPE_UNKNOWN
+// FILE_TYPE_DISK for an open file: the MSVC CRT's _sopen (fopen) closes the handle and fails when the type is
+// FILE_TYPE_UNKNOWN (Fallout: New Vegas opens its BSA archives with fopen_s). Other handles: unknown, no error
+SHIM(kernel32_GetFileType, 1) {
+    Handle *h = hget(ARG(0));
+    if (h && h->type == H_FILE) return 1;          // FILE_TYPE_DISK
+    if (!h) LAST_ERROR = ERROR_INVALID_HANDLE;
+    else LAST_ERROR = 0;
+    return 0;                                      // FILE_TYPE_UNKNOWN
+}
 
 // interlocked operations on guest memory (guest threads are host threads, so these must be real atomics)
 #define GATOM(a) ((uint32_t *)G2H(a))
@@ -1441,4 +1457,47 @@ SHIM(kernel32_InterlockedFlushSList, 1) {
     pthread_mutex_lock(&slist_mu);
     uint32_t h = ARG(0), e = rd32(h); wr32(h, 0); wr16(h + 4, 0);
     pthread_mutex_unlock(&slist_mu); return e;
+}
+
+// ---- more of kernel32 (Fallout: New Vegas) ----
+SHIM(kernel32_lstrcpyA, 2) { if (ARG(0) && ARG(1)) memmove(G2H(ARG(0)), STR(1), strlen(STR(1)) + 1); return ARG(0); }
+SHIM(kernel32_lstrcatA, 2) {   // FNV builds its plugin search pattern with it ("Data\\" + "*.esm")
+    if (!ARG(0) || !ARG(1)) return 0;
+    size_t k = strlen((char *)G2H(ARG(0)));
+    memmove((char *)G2H(ARG(0)) + k, STR(1), strlen(STR(1)) + 1);
+    return ARG(0);
+}
+SHIM(kernel32_CompareFileTime, 2) {
+    uint64_t a = rd32(ARG(0)) | (uint64_t)rd32(ARG(0) + 4) << 32, b = rd32(ARG(1)) | (uint64_t)rd32(ARG(1) + 4) << 32;
+    return a < b ? 0xFFFFFFFFu : a > b ? 1 : 0;
+}
+SHIM(kernel32_GetDriveTypeA, 1) { return 3; }   // DRIVE_FIXED
+// SetFilePointerEx(h, LARGE_INTEGER distance (2 slots), PLARGE_INTEGER newpos, method)
+SHIM(kernel32_SetFilePointerEx, 5) {
+    Handle *f = hget(ARG(0));
+    if (!f || f->type != H_FILE) { LAST_ERROR = ERROR_INVALID_HANDLE; return 0; }
+    int64_t off = (int64_t)((uint64_t)ARG(2) << 32 | ARG(1));
+    off_t r = lseek(f->fd, off, ARG(4) == 0 ? SEEK_SET : ARG(4) == 1 ? SEEK_CUR : SEEK_END);
+    if (r < 0) { LAST_ERROR = 131; return 0; }   // ERROR_NEGATIVE_SEEK
+    if (ARG(3)) { wr32(ARG(3), (uint32_t)r); wr32(ARG(3) + 4, (uint32_t)((uint64_t)r >> 32)); }
+    return 1;
+}
+// MEMORY_BASIC_INFORMATION: BaseAddress, AllocationBase, AllocationProtect, RegionSize, State, Protect, Type
+SHIM(kernel32_VirtualQuery, 3) {
+    uint32_t base, size, state, prot, p = ARG(1);
+    if (!p || ARG(2) < 28 || !gvm_query(ARG(0), &base, &size, &state, &prot)) return 0;
+    wr32(p, base); wr32(p + 4, state == 0x10000 ? 0 : base); wr32(p + 8, state == 0x10000 ? 0 : prot); wr32(p + 12, size);
+    wr32(p + 16, state); wr32(p + 20, state == 0x10000 ? 0 : prot); wr32(p + 24, state == 0x10000 ? 0 : 0x20000);   // MEM_PRIVATE
+    return 28;
+}
+SHIM(kernel32_SystemTimeToTzSpecificLocalTime, 3) {   // the host's local time zone, whatever the one asked for
+    if (!ARG(1) || !ARG(2)) return 0;
+    struct tm t = {0};
+    t.tm_year = rd16(ARG(1)) - 1900; t.tm_mon = rd16(ARG(1) + 2) - 1; t.tm_mday = rd16(ARG(1) + 6);
+    t.tm_hour = rd16(ARG(1) + 8); t.tm_min = rd16(ARG(1) + 10); t.tm_sec = rd16(ARG(1) + 12);
+    time_t s = timegm(&t); struct tm l; localtime_r(&s, &l);
+    uint32_t o = ARG(2);
+    wr16(o, (uint16_t)(l.tm_year + 1900)); wr16(o + 2, (uint16_t)(l.tm_mon + 1)); wr16(o + 4, (uint16_t)l.tm_wday); wr16(o + 6, (uint16_t)l.tm_mday);
+    wr16(o + 8, (uint16_t)l.tm_hour); wr16(o + 10, (uint16_t)l.tm_min); wr16(o + 12, (uint16_t)l.tm_sec); wr16(o + 14, rd16(ARG(1) + 14));
+    return 1;
 }

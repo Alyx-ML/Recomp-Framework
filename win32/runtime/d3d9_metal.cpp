@@ -1183,7 +1183,7 @@ struct Direct3D : Obj<Def9> {
         static std::vector<D3DDISPLAYMODE> v;
         if (v.empty()) {
             int sw, sh; rt_cocoa_screen_size(&sw, &sh); UINT hz = (UINT)rt_cocoa_refresh_hz();
-            static const UINT list[][2] = {{800, 600}, {1024, 768}, {1280, 720}, {1280, 800}, {1366, 768}, {1440, 900}, {1600, 900}, {1680, 1050},
+            static const UINT list[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 800}, {1366, 768}, {1440, 900}, {1600, 900}, {1680, 1050},
                                            {1920, 1080}, {1920, 1200}, {2560, 1440}, {2560, 1600}, {3840, 2160}};
             for (auto &m : list) if ((int)m[0] <= sw && (int)m[1] <= sh) v.push_back(D3DDISPLAYMODE{m[0], m[1], hz, D3DFMT_X8R8G8B8});
             bool have = false; for (auto &m : v) if ((int)m.Width == sw && (int)m.Height == sh) have = true;
