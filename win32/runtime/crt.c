@@ -100,7 +100,9 @@ CSHIM(crt_wcsstr) {
     const uint16_t *h = WSTR(0), *n = WSTR(1);
     size_t nl = w_len(n);
     if (!nl) return ARG(0);
-    for (; *h; h++) if (!memcmp(h, n, nl * 2)) return hg(h);
+    // character by character: a memcmp of the needle's length would read past the haystack's terminator, and a
+    // string that ends at the end of a mapping faults there
+    for (; *h; h++) { size_t k = 0; while (k < nl && h[k] == n[k]) k++; if (k == nl) return hg(h); }
     return 0;
 }
 CSHIM(crt_strncpy) { strncpy(G2H(ARG(0)), STR(1), ARG(2)); return ARG(0); }
@@ -484,6 +486,7 @@ CSHIM(crt___getmainargs) {   // (int *argc, char ***argv, char ***envp, int expa
     if (ARG(2)) wr32(ARG(2), envp);
     return 0;
 }
+static uint32_t iob;   // FILE[3]: stdin, stdout, stderr (__iob_func, _iob)
 // data exports (_acmdln, _commode, _fmode): their IAT slots must hold a variable's address, not a function's
 void rt_bind_crt_data(void) {
     for (int i = 0; i < ngimports; i++) {
@@ -492,7 +495,8 @@ void rt_bind_crt_data(void) {
         if (strncasecmp(gimports[i].name, "msvcr", 5)) continue;
         uint32_t var = 0;
         if (!strcmp(n, "_acmdln")) { var = gcalloc(1, 4); wr32(var, gstrdup(rt_cmdline)); }
-        else if (!strcmp(n, "_commode") || !strcmp(n, "_fmode")) var = gcalloc(1, 4);
+        else if (!strcmp(n, "_commode") || !strcmp(n, "_fmode") || !strcmp(n, "_adjust_fdiv")) var = gcalloc(1, 4);
+        else if (!strcmp(n, "_iob")) { if (!iob) iob = gcalloc(3, 32); var = iob; }   // MSVCR90: FILE _iob[3]
         if (var) wr32(gimports[i].slot, var);
     }
 }
@@ -505,7 +509,6 @@ static uint32_t crt_call(CPU *c, void (*fn)(CPU *), int n, const uint32_t *args)
     fn(c); c->esp = sp; return c->eax;
 }
 // stdin/stdout/stderr: MSVCR110's __iob_func returns FILE[3], 32 bytes each, that the game indexes itself
-static uint32_t iob;
 CSHIM(crt___iob_func) { if (!iob) iob = gcalloc(3, 32); return iob; }
 static FILE *ffile(uint32_t g) {
     if (iob && g >= iob && g < iob + 96) return (g - iob) / 32 == 0 ? stdin : (g - iob) / 32 == 1 ? stdout : stderr;
@@ -873,6 +876,7 @@ void rt_bind_crt_data_tab(const GImport *im, int n) {
         const char *nm = bang + 1; uint32_t var = 0;
         if (!strcmp(nm, "_acmdln")) { var = gcalloc(1, 4); wr32(var, gstrdup(rt_cmdline)); }
         else if (!strcmp(nm, "_commode") || !strcmp(nm, "_fmode") || !strcmp(nm, "_adjust_fdiv")) var = gcalloc(1, 4);
+        else if (!strcmp(nm, "_iob")) { if (!iob) iob = gcalloc(3, 32); var = iob; }   // MSVCR90: FILE _iob[3]
         if (var) wr32(im[i].slot, var);
     }
 }
@@ -892,3 +896,219 @@ CSHIM(crt_localeconv) {
     }
     return lc;
 }
+
+// ---------------- batch 3 (BLR Classic, Visual C++ 2008): MSVCR90 ----------------
+// What the 2008 runtime adds to the earlier batches: its startup (__p__fmode), the std::exception family MSVCP90
+// builds on, the locale queries MSVCP90's facets make, and a few older file and string functions.
+// Claude Opus - 2026-11-28
+CSHIM(crt___p__fmode) { static uint32_t p; if (!p) p = gcalloc(1, 4); return p; }
+CSHIM(crt__set_SSE2_enable) { return 1; }
+CSHIM(crt__invalid_parameter_noinfo) { return 0; }
+CSHIM(crt___uncaught_exception) { return 0; }
+CSHIM(crt__flushall) { fflush(NULL); return 0; }
+// operator new / delete
+CSHIM(crt___2_YAPAXI_Z) { return gmalloc(ARG(0) ? ARG(0) : 1); }
+CSHIM(crt___3_YAXPAX_Z) { gfree(ARG(0)); return 0; }
+CSHIM(crt____V_YAXPAX_Z) { gfree(ARG(0)); return 0; }
+CSHIM(crt___set_new_handler__YAP6AHI_ZP6AHI_Z_Z) { return 0; }
+CSHIM(crt__realloc_crt) { return grealloc(ARG(0), ARG(1)); }
+// std::exception {vtable, const char *what, int owns}; bad_cast derives from it with its own vtable
+static uint32_t exc_vt, badcast_vt;
+static void exc_free(uint32_t self) { if (rd32(self + 8) && rd32(self + 4)) gfree(rd32(self + 4)); wr32(self + 4, 0); wr32(self + 8, 0); }
+static void exc_set(uint32_t self, uint32_t vt, uint32_t what, int copy) {
+    wr32(self, vt);
+    if (copy && what) { wr32(self + 4, gstrdup((const char *)G2H(what))); wr32(self + 8, 1); }
+    else { wr32(self + 4, what); wr32(self + 8, 0); }
+}
+static void exc_what(CPU *c) {   // virtual const char *what() const (thiscall)
+    static uint32_t unknown; if (!unknown) unknown = gstrdup("Unknown exception");
+    uint32_t w = rd32(c->ecx + 4); c->eax = w ? w : unknown; c->esp += 4;
+}
+static void exc_vdtor(CPU *c) {  // virtual void *`scalar deleting destructor'(unsigned flags) (thiscall)
+    uint32_t self = c->ecx, flags = rd32(c->esp + 4);
+    exc_free(self); if (flags & 1) gfree(self);
+    c->eax = self; c->esp += 8;
+}
+static uint32_t vt_of(uint32_t *vt) {
+    if (!*vt) { *vt = gcalloc(2, 4); wr32(*vt, rt_host_fn(exc_vdtor, "std::exception::~exception")); wr32(*vt + 4, rt_host_fn(exc_what, "std::exception::what")); }
+    return *vt;
+}
+SHIM(crt___0exception_std__QAE_XZ, 0) { exc_set(c->ecx, vt_of(&exc_vt), 0, 0); return c->ecx; }
+SHIM(crt___0exception_std__QAE_ABQBD_Z, 1) { exc_set(c->ecx, vt_of(&exc_vt), rd32(ARG(0)), 1); return c->ecx; }
+SHIM(crt___0exception_std__QAE_ABQBDH_Z, 2) { exc_set(c->ecx, vt_of(&exc_vt), rd32(ARG(0)), 0); return c->ecx; }
+SHIM(crt___0exception_std__QAE_ABV01__Z, 1) { exc_set(c->ecx, vt_of(&exc_vt), rd32(ARG(0) + 4), rd32(ARG(0) + 8) != 0); return c->ecx; }
+SHIM(crt___1exception_std__UAE_XZ, 0) { exc_free(c->ecx); return 0; }
+SHIM(crt__what_exception_std__UBEPBDXZ, 0) { static uint32_t u; if (!u) u = gstrdup("Unknown exception"); uint32_t w = rd32(c->ecx + 4); return w ? w : u; }
+SHIM(crt___0bad_cast_std__QAE_PBD_Z, 1) { exc_set(c->ecx, vt_of(&badcast_vt), ARG(0), 1); return c->ecx; }
+SHIM(crt___0bad_cast_std__QAE_ABV01__Z, 1) { exc_set(c->ecx, vt_of(&badcast_vt), rd32(ARG(0) + 4), rd32(ARG(0) + 8) != 0); return c->ecx; }
+SHIM(crt___1bad_cast_std__UAE_XZ, 0) { exc_free(c->ecx); return 0; }
+SHIM(crt___type_info_dtor_internal_method_type_info__QAEXXZ, 0) { return 0; }
+// __RTDynamicCast(object, vfptr offset, source type, target type, is a reference): MSVC RTTI. The complete object
+// locator before the vtable gives the complete object and its class hierarchy; the target is the base whose type
+// descriptor matches (by pointer, else by decorated name)
+CSHIM(crt___RTDynamicCast) {
+    uint32_t obj = ARG(0), target = ARG(3);
+    if (!obj) return 0;
+    uint32_t col = rd32(rd32(obj) - 4); if (!col) return 0;
+    uint32_t complete = obj - rd32(col + 4);
+    uint32_t chd = rd32(col + 16), n = rd32(chd + 8), arr = rd32(chd + 12);
+    const char *tname = (const char *)G2H(target + 8);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t bcd = rd32(arr + 4 * i), td = rd32(bcd);
+        if (td != target && strcmp((const char *)G2H(td + 8), tname)) continue;
+        int32_t mdisp = (int32_t)rd32(bcd + 8), pdisp = (int32_t)rd32(bcd + 12), vdisp = (int32_t)rd32(bcd + 16);
+        uint32_t r = complete + (uint32_t)mdisp;
+        if (pdisp >= 0) r = complete + (uint32_t)pdisp + rd32(rd32(complete + (uint32_t)pdisp) + (uint32_t)vdisp) + (uint32_t)mdisp;
+        return r;
+    }
+    return 0;
+}
+// locale: the "C" locale, code page 1252
+CSHIM(crt____lc_codepage_func) { return 1252; }
+CSHIM(crt____lc_collate_cp_func) { return 1252; }
+CSHIM(crt____lc_handle_func) { static uint32_t h; if (!h) h = gcalloc(6, 4); return h; }
+CSHIM(crt____mb_cur_max_func) { return 1; }
+CSHIM(crt____mb_cur_max_l_func) { return 1; }
+CSHIM(crt___pctype_func) {   // classification table for 0..255 (_UPPER 1, _LOWER 2, _DIGIT 4, _SPACE 8, _PUNCT 16, _CONTROL 32, _BLANK 64, _HEX 128, alpha 0x100)
+    static uint32_t t;
+    if (!t) {
+        t = gcalloc(257, 2);
+        for (int ch = 0; ch < 256; ch++) {
+            uint16_t f = 0;
+            if (ch < 128) {
+                if (isupper(ch)) f |= 0x101; if (islower(ch)) f |= 0x102; if (isdigit(ch)) f |= 4; if (isspace(ch)) f |= 8;
+                if (ispunct(ch)) f |= 16; if (iscntrl(ch)) f |= 32; if (ch == ' ' || ch == '\t') f |= 64; if (isxdigit(ch)) f |= 128;
+            }
+            wr16(t + 2u * (uint32_t)ch, f);
+        }
+    }
+    return t;
+}
+CSHIM(crt__create_locale) { uint32_t l = gcalloc(1, 8); wr32(l, gcalloc(1, 0x100)); wr32(l + 4, gcalloc(1, 0x200)); return l; }
+CSHIM(crt__free_locale) { return 0; }
+CSHIM(crt_setlocale) { static uint32_t cl; if (!cl) cl = gstrdup("C"); return cl; }
+static uint32_t map_case(uint32_t flags, uint32_t ch) { return (flags & 0x100) ? (uint32_t)tolower((int)ch) : (flags & 0x200) ? (uint32_t)toupper((int)ch) : ch; }
+// __crtLCMapStringA(locale, lcid, flags, src, n, dst, ndst, code page, error)
+CSHIM(crt___crtLCMapStringA) {
+    uint32_t flags = ARG(2), src = ARG(3), dst = ARG(5), nd = ARG(6); int32_t n = (int32_t)ARG(4);
+    if (n < 0) n = (int32_t)strlen((const char *)G2H(src)) + 1;
+    if (!nd) return (uint32_t)n;
+    int32_t k = n < (int32_t)nd ? n : (int32_t)nd;
+    for (int32_t i = 0; i < k; i++) wr8(dst + (uint32_t)i, (uint8_t)map_case(flags, rd8(src + (uint32_t)i)));
+    return (uint32_t)k;
+}
+// __crtLCMapStringW(locale name or lcid, flags, src, n, dst, ndst)
+CSHIM(crt___crtLCMapStringW) {
+    uint32_t flags = ARG(1), src = ARG(2), dst = ARG(4), nd = ARG(5); int32_t n = (int32_t)ARG(3);
+    if (n < 0) n = (int32_t)w_len(G2H(src)) + 1;
+    if (!nd) return (uint32_t)n;
+    int32_t k = n < (int32_t)nd ? n : (int32_t)nd;
+    for (int32_t i = 0; i < k; i++) { uint16_t ch = rd16(src + 2u * (uint32_t)i); wr16(dst + 2u * (uint32_t)i, ch < 128 ? (uint16_t)map_case(flags, ch) : ch); }
+    return (uint32_t)k;
+}
+static uint32_t cmp3(int r) { return r < 0 ? 1 : r > 0 ? 3 : 2; }   // CSTR_LESS_THAN / EQUAL / GREATER_THAN
+// __crtCompareStringA(locale, lcid, flags, s1, n1, s2, n2, code page)
+CSHIM(crt___crtCompareStringA) {
+    int32_t n1 = (int32_t)ARG(4), n2 = (int32_t)ARG(6);
+    const char *a = STR(3), *b = STR(5);
+    if (n1 < 0) n1 = (int32_t)strlen(a); if (n2 < 0) n2 = (int32_t)strlen(b);
+    int r = (ARG(2) & 1) ? strncasecmp(a, b, (size_t)(n1 < n2 ? n1 : n2)) : memcmp(a, b, (size_t)(n1 < n2 ? n1 : n2));
+    return cmp3(r ? r : n1 - n2);
+}
+// __crtCompareStringW(locale name or lcid, flags, s1, n1, s2, n2)
+CSHIM(crt___crtCompareStringW) {
+    int32_t n1 = (int32_t)ARG(3), n2 = (int32_t)ARG(5);
+    const uint16_t *a = WSTR(2), *b = WSTR(4);
+    if (n1 < 0) n1 = (int32_t)w_len(a); if (n2 < 0) n2 = (int32_t)w_len(b);
+    for (int32_t i = 0; i < n1 && i < n2; i++) if (a[i] != b[i]) return cmp3(a[i] < b[i] ? -1 : 1);
+    return cmp3(n1 - n2);
+}
+// __crtGetStringTypeW(locale, info type, src, n, out types, code page, lcid): CT_CTYPE1 flags
+CSHIM(crt___crtGetStringTypeW) {
+    uint32_t src = ARG(2), out = ARG(4); int32_t n = (int32_t)ARG(3);
+    if (n < 0) n = (int32_t)w_len(G2H(src)) + 1;
+    for (int32_t i = 0; i < n; i++) {
+        uint16_t ch = rd16(src + 2u * (uint32_t)i), f = 0;
+        if (ch < 128) { if (isupper(ch)) f |= 0x101; if (islower(ch)) f |= 0x102; if (isdigit(ch)) f |= 4; if (isspace(ch)) f |= 8;
+                        if (ispunct(ch)) f |= 16; if (iscntrl(ch)) f |= 32; if (ch == ' ' || ch == '\t') f |= 64; if (isxdigit(ch)) f |= 128; }
+        else f = 0x100;
+        wr16(out + 2u * (uint32_t)i, f);
+    }
+    return 1;
+}
+// time names for std::time_get/put: ":Sun:Sunday:...", and a zeroed __lc_time_data
+CSHIM(crt__Getdays) { return gstrdup(":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday"); }
+CSHIM(crt__Getmonths) { return gstrdup(":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December"); }
+CSHIM(crt__Gettnames) { return gcalloc(1, 0x200); }
+CSHIM(crt__Strftime) {   // (buf, size, format, struct tm *, time names)
+    struct tm t; memset(&t, 0, sizeof t); uint32_t g = ARG(3);
+    t.tm_sec = (int)rd32(g); t.tm_min = (int)rd32(g + 4); t.tm_hour = (int)rd32(g + 8); t.tm_mday = (int)rd32(g + 12);
+    t.tm_mon = (int)rd32(g + 16); t.tm_year = (int)rd32(g + 20); t.tm_wday = (int)rd32(g + 24); t.tm_yday = (int)rd32(g + 28);
+    return (uint32_t)strftime(G2H(ARG(0)), ARG(1), STR(2), &t);
+}
+// files
+CSHIM(crt__getcwd) {   // (buf, size): the game's current directory
+    void I_kernel32_GetCurrentDirectoryA(CPU *);
+    uint32_t buf = ARG(0), n = ARG(1); if (!buf) { n = n ? n : 1024; buf = gmalloc(n); }
+    uint32_t a[2] = {n, buf}; uint32_t len = crt_call(c, I_kernel32_GetCurrentDirectoryA, 2, a);
+    return len && len < n ? buf : 0;
+}
+CSHIM(crt__mkdir) { char p[1024]; return (uint32_t)mkdir(rt_host_path(STR(0), p, sizeof p), 0755); }
+CSHIM(crt__stat64) { return do_stat(STR(0), ARG(1), 1); }
+CSHIM(crt__fstat64) { struct stat st; if (fstat((int)ARG(0), &st)) return 0xFFFFFFFFu; put_stat(ARG(1), &st, 1); return 0; }
+CSHIM(crt__lseeki64) { off_t r = lseek((int)ARG(0), (off_t)(int64_t)(ARG(1) | (uint64_t)ARG(2) << 32), (int)ARG(3)); c->edx = (uint32_t)((uint64_t)r >> 32); return (uint32_t)r; }
+CSHIM(crt_fopen_s) {   // (FILE **pf, path, mode) -> errno
+    void I_crt_fopen(CPU *);
+    uint32_t a[2] = {ARG(1), ARG(2)}; uint32_t f = crt_call(c, I_crt_fopen, 2, a);
+    if (ARG(0)) wr32(ARG(0), f);
+    return f ? 0 : 2;
+}
+CSHIM(crt__wfsopen) { void I_crt__wfopen(CPU *); uint32_t a[2] = {ARG(0), ARG(1)}; return crt_call(c, I_crt__wfopen, 2, a); }
+CSHIM(crt_fgetc) { FILE *f = ffile(ARG(0)); return f ? (uint32_t)fgetc(f) : 0xFFFFFFFFu; }
+CSHIM(crt_ungetc) { FILE *f = ffile(ARG(1)); return f ? (uint32_t)ungetc((int)ARG(0), f) : 0xFFFFFFFFu; }
+CSHIM(crt_fgetwc) { FILE *f = ffile(ARG(0)); if (!f) return 0xFFFF; int a = fgetc(f); if (a == EOF) return 0xFFFF; int b = fgetc(f); return b == EOF ? 0xFFFF : (uint32_t)(a | b << 8); }
+CSHIM(crt_fputwc) { FILE *f = ffile(ARG(1)); if (!f) return 0xFFFF; fputc((int)(ARG(0) & 0xFF), f); fputc((int)(ARG(0) >> 8 & 0xFF), f); return ARG(0) & 0xFFFF; }
+CSHIM(crt_ungetwc) { FILE *f = ffile(ARG(1)); if (!f) return 0xFFFF; fseeko(f, -2, SEEK_CUR); return ARG(0) & 0xFFFF; }
+CSHIM(crt_setvbuf) { return 0; }
+CSHIM(crt_fgetpos) { FILE *f = ffile(ARG(0)); if (!f) return 0xFFFFFFFFu; wr64(ARG(1), (uint64_t)ftello(f)); return 0; }
+CSHIM(crt_fsetpos) { FILE *f = ffile(ARG(0)); if (!f) return 0xFFFFFFFFu; return (uint32_t)fseeko(f, (off_t)rd64(ARG(1)), SEEK_SET); }
+// strings and numbers
+CSHIM(crt_strlen) { return (uint32_t)strlen(STR(0)); }
+CSHIM(crt_wcslen) { return (uint32_t)w_len(WSTR(0)); }
+CSHIM(crt_wcsnlen) { uint32_t n = 0; const uint16_t *s = WSTR(0); while (n < ARG(1) && s[n]) n++; return n; }
+CSHIM(crt_atol) { return (uint32_t)atol(STR(0)); }
+CSHIM(crt_towlower) { uint32_t ch = ARG(0) & 0xFFFF; return ch < 128 ? (uint32_t)tolower((int)ch) : ch; }
+CSHIM(crt_towupper) { uint32_t ch = ARG(0) & 0xFFFF; return ch < 128 ? (uint32_t)toupper((int)ch) : ch; }
+CSHIM(crt__itoa) {   // (value, buf, radix)
+    char b[40]; int32_t v = (int32_t)ARG(0); uint32_t radix = ARG(2);
+    if (radix == 10) snprintf(b, sizeof b, "%d", v);
+    else { uint32_t u = (uint32_t)v; char t[40]; int k = 0; do { t[k++] = "0123456789abcdefghijklmnopqrstuvwxyz"[u % radix]; u /= radix; } while (u && k < 39); for (int i = 0; i < k; i++) b[i] = t[k - 1 - i]; b[k] = 0; }
+    memcpy(G2H(ARG(1)), b, strlen(b) + 1); return ARG(1);
+}
+CSHIM(crt__ui64toa_s) {   // (value lo, hi, buf, size, radix)
+    uint64_t v = ARG(0) | (uint64_t)ARG(1) << 32; uint32_t radix = ARG(4); char t[72]; int k = 0;
+    do { t[k++] = "0123456789abcdefghijklmnopqrstuvwxyz"[v % radix]; v /= radix; } while (v && k < 70);
+    if ((uint32_t)k + 1 > ARG(3)) return 34;
+    for (int i = 0; i < k; i++) wr8(ARG(2) + (uint32_t)i, (uint8_t)t[k - 1 - i]); wr8(ARG(2) + (uint32_t)k, 0);
+    return 0;
+}
+CSHIM(crt_memcpy_s) { if (ARG(3) > ARG(1)) return 34; if (ARG(3)) memmove(G2H(ARG(0)), G2H(ARG(2)), ARG(3)); return 0; }
+CSHIM(crt_memmove_s) { if (ARG(3) > ARG(1)) return 34; if (ARG(3)) memmove(G2H(ARG(0)), G2H(ARG(2)), ARG(3)); return 0; }
+CSHIM(crt_mbstowcs_s) {   // (size_t *converted, wchar_t *dst, size_t dst size, const char *src, size_t count)
+    const char *s = STR(3); size_t n = strlen(s), lim = ARG(4) < n ? ARG(4) : n;
+    if (ARG(1)) { if (lim + 1 > ARG(2)) lim = ARG(2) ? ARG(2) - 1 : 0; for (size_t i = 0; i < lim; i++) wr16(ARG(1) + 2 * (uint32_t)i, (uint8_t)s[i]); if (ARG(2)) wr16(ARG(1) + 2 * (uint32_t)lim, 0); }
+    if (ARG(0)) wr32(ARG(0), (uint32_t)lim + 1);
+    return 0;
+}
+CSHIM(crt_rand_s) { if (ARG(0)) wr32(ARG(0), arc4random()); return 0; }
+CSHIM(crt_vsprintf_s) { char *s = gfmt(STR(2), ARG(3), 0); uint32_t r = put_s(ARG(0), ARG(1), 0xFFFFFFFFu, s); free(s); return r; }
+CSHIM(crt_vswprintf_s) { char *s = wfmt(ARG(2), ARG(3)); uint32_t r = put_w(ARG(0), ARG(1), 0xFFFFFFFFu, s, 0); free(s); return r; }
+CSHIM(crt__vswprintf_c_l) { char *s = wfmt(ARG(2), ARG(4)); uint32_t r = put_w(ARG(0), ARG(1), 0xFFFFFFFFu, s, 0); free(s); return r; }
+// math: cdecl doubles in, result in st0
+RAWSHIM(crt_atan2) { FPUSH(c, atan2(ARGD(0), ARGD(2))); }
+RAWSHIM(crt_pow) { FPUSH(c, pow(ARGD(0), ARGD(2))); }
+RAWSHIM(crt_exp) { FPUSH(c, exp(ARGD(0))); }
+RAWSHIM(crt_log) { FPUSH(c, log(ARGD(0))); }
+RAWSHIM(crt_sqrt) { FPUSH(c, sqrt(ARGD(0))); }
+RAWSHIM(crt_tan) { FPUSH(c, tan(ARGD(0))); }
+CI1(tan, tan(x))

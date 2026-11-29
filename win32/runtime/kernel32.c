@@ -2,6 +2,10 @@
 // kernel32 for 32-bit guests: handles, synchronization, threads, files (with overlapped and ReadFileEx/APC I/O),
 // memory, time, INI files.
 #include "rt32.h"
+#include <dlfcn.h>
+#include <mach/mach_vm.h>
+#include <sys/mman.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -386,7 +390,14 @@ SHIM(kernel32_CreateFileA, 7) {
     default: break;                          // OPEN_EXISTING
     }
     int fd = open(p, o, 0644);
-    if (fd < 0) { if (trace_files) rt_log("[file] CreateFileA %s -> %s", p, strerror(errno)); LAST_ERROR = file_error(); return INVALID_HANDLE; }
+    if (fd < 0) {
+        if (trace_files) {
+            char st[256] = ""; size_t o = 0;   // code addresses on the stack: the callers, roughly
+            for (int k = 1; k < 64 && o < 230; k++) { uint32_t v = rd32(c->esp + 4u * (uint32_t)k); if (v >= gimage_base + 0x1000 && v < gimage_base + 0xcd0000) o += (size_t)snprintf(st + o, sizeof st - o, " %x", v); }
+            rt_log("[file] CreateFileA \"%s\" (%s) -> %s (from 0x%x;%s)", STR(0), p, strerror(errno), rd32(c->esp), st);
+        }
+        LAST_ERROR = file_error(); return INVALID_HANDLE;
+    }
     uint32_t h = hnew(H_FILE); Handle *hd = hget(h);
     hd->fd = fd; hd->overlapped = (flags & 0x40000000u) != 0;
     if (trace_files) rt_log("[file] CreateFileA %s -> 0x%x%s", p, h, hd->overlapped ? " (overlapped)" : "");
@@ -881,7 +892,11 @@ static int dll_known(const char *n) {
 static uint32_t dll_load(const char *n) {
     static int trace = -1; if (trace < 0) trace = getenv("RT_DLL_TRACE") != NULL;
     if (!n) { LAST_ERROR = 87; return 0; }
-    { const RtModule *m = rt_module_find(n); if (m) { if (trace) rt_log("[dll] LoadLibrary %s -> module at 0x%x", n, m->base); return m->base; } }
+    // a full path into the system folder means the system DLL even when a game DLL of that name is loaded (a proxy
+    // dinput8.dll loads the real one from there)
+    int system = strcasestr(n, "\\system32\\") || strcasestr(n, "\\syswow64\\");
+    if (system) { const char *b = strrchr(n, '\\'); n = b ? b + 1 : n; }
+    if (!system) { const RtModule *m = rt_module_find(n); if (m) { if (trace) rt_log("[dll] LoadLibrary %s -> module at 0x%x", n, m->base); return m->base; } }
     if (!dll_known(n)) { if (trace) rt_log("[dll] LoadLibrary %s -> not available", n); LAST_ERROR = 126; return 0; }
     for (int i = 0; i < ndlls; i++) if (!strcasecmp(dll_names[i], n)) return 0x7FF00000u + 0x10000u * (uint32_t)i;
     if (ndlls >= 64) { LAST_ERROR = 8; return 0; }
@@ -906,6 +921,15 @@ SHIM(kernel32_GetProcAddress, 2) {
     if (name < 0x10000u) { LAST_ERROR = 127; return 0; }   // by ordinal: not supported
     const char *n = G2H(name);
     gfn f = rt_import_by_name(dll, n);
+    if (!f && dll) {   // any shim the runtime has (I_<dll>_<name>), even if the game itself never imports it
+        char sym[256], d[64]; snprintf(d, sizeof d, "%s", dll);
+        char *dot = strrchr(d, '.'); if (dot && !strcasecmp(dot, ".dll")) *dot = 0;
+        for (char *p = d; *p; p++) *p = (char)tolower(*p);
+        int crt = !strncmp(d, "msvcr", 5) || !strncmp(d, "msvcp", 5) || !strncmp(d, "ucrtbase", 8) || !strncmp(d, "vcruntime", 9) || !strncmp(d, "api-ms-win-crt-", 15);
+        snprintf(sym, sizeof sym, "I_%s_%s", crt ? "crt" : d, n);
+        for (char *p = sym; *p; p++) if (!isalnum((unsigned char)*p) && *p != '_') *p = '_';
+        f = (gfn)dlsym(RTLD_DEFAULT, sym);
+    }
     if (!f) { static int trace = -1; if (trace < 0) trace = getenv("RT_DLL_TRACE") != NULL;
               if (trace) rt_log("[dll] GetProcAddress %s!%s -> not found", dll ? dll : "?", n);
               LAST_ERROR = 127; return 0; }
@@ -1027,6 +1051,14 @@ SHIM(kernel32_CompareStringA, 6) {   // (lcid, flags, s1, n1, s2, n2) -> 1 less,
 SHIM(kernel32_FormatMessageA, 7) { return 0; }
 SHIM(kernel32_FormatMessageW, 7) { return 0; }
 SHIM(kernel32_LocalFree, 1) { return 0; }
+// [addr, addr+n) readable in this process (guest memory is a reservation: most of it faults)
+#include <mach/mach.h>
+static int host_readable(const void *addr, size_t n) {
+    mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)addr; mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+    if (mach_vm_region(mach_task_self(), &a, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) return 0;
+    return a <= (mach_vm_address_t)(uintptr_t)addr && (mach_vm_address_t)(uintptr_t)addr + n <= a + size && (info.protection & VM_PROT_READ);
+}
 SHIM(kernel32_RaiseException, 4) {   // (code, flags, nargs, args)
     if (ARG(0) == 0x406D1388u) {        // MSVC SetThreadName: only a debugger catches it; name the host thread and go on
         uint32_t a = ARG(3);
@@ -1038,6 +1070,21 @@ SHIM(kernel32_RaiseException, 4) {   // (code, flags, nargs, args)
             rt_log("[k32] thread 0x%x is \"%s\"", tid == 0xFFFFFFFFu ? rt_thread()->tid : tid, name);
         }
         return 0;
+    }
+    {   // the error text is usually somewhere on the stack (Unreal's appErrorf passes its message down): log any
+        // pointer there to a readable string, UTF-16 or 8-bit
+        int shown = 0;
+        for (int k = 0; k < 512 && shown < 8; k++) {
+            uint32_t v = rd32(c->esp + 4u * (uint32_t)k);
+            if (v < 0x10000u || v >= 0xFFFF0000u) continue;
+            if (!host_readable(G2H(v), 400)) continue;
+            const uint16_t *w = (const uint16_t *)G2H(v); char t[200]; size_t n = 0;
+            while (n < 190 && w[n] >= 32 && w[n] < 127) { t[n] = (char)w[n]; n++; }
+            if (n >= 12 && w[n] == 0) { t[n] = 0; rt_log("[rt]   stack string (UTF-16) at 0x%x: %s", v, t); shown++; continue; }
+            const char *a8 = (const char *)G2H(v); n = 0;
+            while (n < 190 && a8[n] >= 32 && a8[n] < 127) n++;
+            if (n >= 16 && a8[n] == 0) { rt_log("[rt]   stack string at 0x%x: %.190s", v, a8); shown++; }
+        }
     }
     rt_fatal("RaiseException(code 0x%x, flags 0x%x) from 0x%x", ARG(0), ARG(1), rd32(c->esp));
 }
@@ -1258,3 +1305,140 @@ SHIM(kernel32_GetConsoleOutputCP, 0) { return 437; }
 SHIM(kernel32_GetConsoleMode, 2) { return 0; }
 SHIM(kernel32_FlushConsoleInputBuffer, 1) { return 1; }
 SHIM(kernel32_WriteConsoleA, 5) { fwrite(G2H(ARG(1)), 1, ARG(2), stderr); if (ARG(3)) wr32(ARG(3), ARG(2)); return 1; }
+
+// ---- more kernel32 for BLR Classic (v1.40) and its connection patch ----
+SHIM(kernel32_GetSystemDirectoryW, 2) {
+    static const char sys[] = "C:\\Windows\\system32"; uint32_t n = ARG(1), len = sizeof sys - 1;
+    if (n <= len) return len + 1;
+    for (uint32_t i = 0; i <= len; i++) wr16(ARG(0) + 2 * i, (uint8_t)sys[i]);
+    return len;
+}
+SHIM(kernel32_GetSystemDirectoryA, 2) {
+    static const char sys[] = "C:\\Windows\\system32"; uint32_t n = ARG(1), len = sizeof sys - 1;
+    if (n <= len) return len + 1;
+    memcpy(G2H(ARG(0)), sys, len + 1); return len;
+}
+// profiles (.ini): the W versions read the same files as GetPrivateProfileStringA
+static int profile_read(const char *file, const char *sec, const char *key, char *v, size_t n) {
+    char p[1024]; rt_host_path(file, p, sizeof p);
+    FILE *f = fopen(p, "r"); if (!f) return 0;
+    int found = sec && key && ini_find(f, sec, key, v, n);
+    fclose(f); return found;
+}
+SHIM(kernel32_GetPrivateProfileStringW, 6) {
+    char sec[256] = "", key[256] = "", def[1024] = "", file[1024] = "", v[1024] = "";
+    if (ARG(0)) w_to_utf8(WSTR(0), sec, sizeof sec);
+    if (ARG(1)) w_to_utf8(WSTR(1), key, sizeof key);
+    if (ARG(2)) w_to_utf8(WSTR(2), def, sizeof def);
+    if (ARG(5)) w_to_utf8(WSTR(5), file, sizeof file);
+    if (!ARG(0) || !ARG(1) || !profile_read(file, sec, key, v, sizeof v)) snprintf(v, sizeof v, "%s", def);
+    uint32_t n = ARG(4); if (!n) return 0;
+    uint16_t w[1024]; utf8_to_w(v, w, 1024);
+    uint32_t len = (uint32_t)w_len(w); if (len > n - 1) len = n - 1;
+    memcpy(G2H(ARG(3)), w, 2 * len); wr16(ARG(3) + 2 * len, 0);
+    return len;
+}
+SHIM(kernel32_GetPrivateProfileIntW, 4) {
+    char sec[256] = "", key[256] = "", file[1024] = "", v[64] = "";
+    if (ARG(0)) w_to_utf8(WSTR(0), sec, sizeof sec);
+    if (ARG(1)) w_to_utf8(WSTR(1), key, sizeof key);
+    if (ARG(3)) w_to_utf8(WSTR(3), file, sizeof file);
+    return profile_read(file, sec, key, v, sizeof v) ? (uint32_t)strtol(v, NULL, 0) : ARG(2);
+}
+SHIM(kernel32_GetPrivateProfileIntA, 4) {
+    char v[64] = "";
+    return profile_read(STR(3), STR(0), STR(1), v, sizeof v) ? (uint32_t)strtol(v, NULL, 0) : ARG(2);
+}
+static int wcmp(const uint16_t *a, const uint16_t *b, int fold) {
+    for (;; a++, b++) {
+        uint16_t x = *a, y = *b;
+        if (fold) { if (x >= 'A' && x <= 'Z') x += 32; if (y >= 'A' && y <= 'Z') y += 32; }
+        if (x != y || !x) return x < y ? -1 : x > y;
+    }
+}
+SHIM(kernel32_lstrcmpW, 2) { return (uint32_t)wcmp(WSTR(0), WSTR(1), 0); }
+SHIM(kernel32_lstrcmpiW, 2) { return (uint32_t)wcmp(WSTR(0), WSTR(1), 1); }
+SHIM(kernel32_MulDiv, 3) { int64_t d = (int32_t)ARG(2); if (!d) return 0xFFFFFFFFu; return (uint32_t)(int32_t)(((int64_t)(int32_t)ARG(0) * (int32_t)ARG(1)) / d); }
+SHIM(kernel32_GetProcessAffinityMask, 3) { if (ARG(1)) wr32(ARG(1), 0xFF); if (ARG(2)) wr32(ARG(2), 0xFF); return 1; }
+SHIM(kernel32_SetProcessAffinityMask, 2) { return 1; }
+SHIM(kernel32_CreateIoCompletionPort, 4) { LAST_ERROR = 120; return 0; }   // not implemented
+SHIM(kernel32_GetQueuedCompletionStatus, 5) { LAST_ERROR = 120; return 0; }
+SHIM(kernel32_FlushInstructionCache, 3) { return 1; }
+
+// ---- VirtualProtect, and code patches a DLL makes to the game ----
+// Guest memory is always readable and writable. A DLL that patches the game's code at run time (a "proxy" DLL that
+// rewrites instructions in DllMain) has no effect on translated code, which was made from the original bytes. With
+// RT_CODE_PATCHES=<file>, every change to the image's code made between VirtualProtect calls is written there as
+// "address hex-bytes" lines: the translator's --patch applies them before translating. Claude Opus - 2026-11-28
+static struct { uint32_t addr, size; uint8_t *orig; } vp_regions[64]; static int vp_n;
+static void vp_report(void) {
+    const char *out = getenv("RT_CODE_PATCHES"); if (!out || !vp_n) return;
+    FILE *f = fopen(out, "w"); if (!f) return;
+    int lines = 0;
+    for (int i = 0; i < vp_n; i++) {
+        const uint8_t *now = (const uint8_t *)G2H(vp_regions[i].addr);
+        for (uint32_t k = 0; k < vp_regions[i].size; ) {
+            if (now[k] == vp_regions[i].orig[k]) { k++; continue; }
+            uint32_t e = k; while (e < vp_regions[i].size && (now[e] != vp_regions[i].orig[e] || (e + 1 < vp_regions[i].size && now[e + 1] != vp_regions[i].orig[e + 1]))) e++;
+            fprintf(f, "0x%x ", vp_regions[i].addr + k);
+            for (uint32_t j = k; j < e; j++) fprintf(f, "%02x", now[j]);
+            fputc('\n', f); lines++; k = e;
+        }
+    }
+    fclose(f);
+    rt_log("[rt] code patches: %d written to %s", lines, out);
+}
+SHIM(kernel32_VirtualProtect, 4) {   // (addr, size, new protection, old protection*)
+    uint32_t a = ARG(0), n = ARG(1);
+    if (ARG(3)) wr32(ARG(3), 0x40);   // PAGE_EXECUTE_READWRITE
+    if (a >= gimage_base && a < gimage_base + gimage_size && n && n < 0x100000) {
+        int known = 0;
+        for (int i = 0; i < vp_n; i++) if (vp_regions[i].addr == a && vp_regions[i].size == n) known = 1;
+        if (!known && vp_n < 64) {   // the first time: remember the bytes as they were
+            vp_regions[vp_n].addr = a; vp_regions[vp_n].size = n;
+            vp_regions[vp_n].orig = malloc(n); memcpy(vp_regions[vp_n].orig, G2H(a), n); vp_n++;
+            rt_log("[rt] VirtualProtect 0x%x (%u bytes) in the game's image: code patched at run time?", a, n);
+        }
+        vp_report();
+    }
+    return 1;
+}
+SHIM(kernel32_CompareStringW, 6) {   // (lcid, flags, s1, n1, s2, n2): CSTR_LESS_THAN 1 / EQUAL 2 / GREATER 3
+    int32_t n1 = (int32_t)ARG(3), n2 = (int32_t)ARG(5); const uint16_t *a = WSTR(2), *b = WSTR(4);
+    if (n1 < 0) n1 = (int32_t)w_len(a); if (n2 < 0) n2 = (int32_t)w_len(b);
+    int fold = (ARG(1) & 1) != 0;
+    for (int32_t i = 0; i < n1 && i < n2; i++) {
+        uint16_t x = a[i], y = b[i]; if (fold) { if (x >= 'A' && x <= 'Z') x += 32; if (y >= 'A' && y <= 'Z') y += 32; }
+        if (x != y) return x < y ? 1 : 3;
+    }
+    return n1 < n2 ? 1 : n1 > n2 ? 3 : 2;
+}
+SHIM(kernel32_EnumSystemLocalesA, 2) { return 1; }
+SHIM(kernel32_IsValidLocale, 2) { return 1; }
+SHIM(kernel32_GetUserDefaultLCID, 0) { return 0x409; }
+SHIM(kernel32_GetDateFormatA, 6) { return 0; }
+SHIM(kernel32_GetTimeFormatA, 6) { return 0; }
+SHIM(kernel32_FatalAppExitA, 2) { rt_fatal("FatalAppExit: %s", STR(1) ? STR(1) : ""); }
+SHIM(kernel32_OutputDebugStringA, 1) { if (getenv("RT_DEBUG_STRINGS")) rt_log("[debug] %s", STR(0) ? STR(0) : ""); return 0; }
+SHIM(kernel32_SetEnvironmentVariableA, 2) { return 1; }
+SHIM(kernel32_SwitchToThread, 0) { sched_yield(); return 1; }
+SHIM(kernel32_LocalAlloc, 2) { return (ARG(0) & 0x40) ? gcalloc(1, ARG(1) ? ARG(1) : 1) : gmalloc(ARG(1) ? ARG(1) : 1); }
+// interlocked singly linked lists: SLIST_HEADER {next entry, depth:16 sequence:16}; one lock serves them all
+static pthread_mutex_t slist_mu = PTHREAD_MUTEX_INITIALIZER;
+SHIM(kernel32_InterlockedPushEntrySList, 2) {
+    pthread_mutex_lock(&slist_mu);
+    uint32_t h = ARG(0), e = ARG(1), old = rd32(h);
+    wr32(e, old); wr32(h, e); wr16(h + 4, (uint16_t)(rd16(h + 4) + 1)); wr16(h + 6, (uint16_t)(rd16(h + 6) + 1));
+    pthread_mutex_unlock(&slist_mu); return old;
+}
+SHIM(kernel32_InterlockedPopEntrySList, 1) {
+    pthread_mutex_lock(&slist_mu);
+    uint32_t h = ARG(0), e = rd32(h);
+    if (e) { wr32(h, rd32(e)); wr16(h + 4, (uint16_t)(rd16(h + 4) - 1)); wr16(h + 6, (uint16_t)(rd16(h + 6) + 1)); }
+    pthread_mutex_unlock(&slist_mu); return e;
+}
+SHIM(kernel32_InterlockedFlushSList, 1) {
+    pthread_mutex_lock(&slist_mu);
+    uint32_t h = ARG(0), e = rd32(h); wr32(h, 0); wr16(h + 4, 0);
+    pthread_mutex_unlock(&slist_mu); return e;
+}

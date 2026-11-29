@@ -2,6 +2,8 @@
 // and uploaded from any thread.
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <MetalFX/MetalFX.h>
+#import <AppKit/NSScreen.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <time.h>
@@ -17,7 +19,9 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h);
 
 #define FRAMES 3                       // frames in flight
 #define RING (24u << 20)               // per-frame upload ring (constants)
-#define NTEX 65536
+// texture handles are never reused (a stale handle can then never name a newer texture); the table is zero pages
+// until touched. BLR v1.40 makes about 75 textures a second, which used up 65536 handles in 15 minutes
+#define NTEX (1u << 24)
 
 static id<MTLDevice> dev;
 static int tex_live, tex_made, tex_freed;   // textures (stats line)
@@ -577,6 +581,25 @@ static void gamma_to(id<MTLTexture> dst, id<MTLTexture> src) {
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
 }
+// MetalFX upscaling: when the game renders below the window's pixel size, the frame is enlarged by MetalFX's spatial
+// scaler (edge-aware, sharper than the compositor's bilinear stretch) into a drawable of the window's own pixel size,
+// keeping the game's aspect. On by default; RT_METALFX=0 turns it off, Cmd+Shift+U (cocoa32.m) switches it while
+// running. Lowering the game's resolution then buys frame rate at a small cost in sharpness. Claude Fable - 2026-11-28
+int mtlr_fx_on = -1;
+static id<MTLFXSpatialScaler> fx; static id<MTLTexture> fx_out;
+static uint32_t fx_iw, fx_ih, fx_ow, fx_oh;
+// the size to present at: the window's pixels, fitted to the game's aspect (the game's own size when not upscaling)
+static CGSize fx_target(uint32_t w, uint32_t h) {
+    if (mtlr_fx_on < 0) { const char *e = getenv("RT_METALFX"); mtlr_fx_on = !(e && *e == '0'); }
+    if (!mtlr_fx_on || !layer) return CGSizeMake(w, h);
+    CGFloat scale = NSScreen.mainScreen.backingScaleFactor; if (scale < 1) scale = 1;
+    CGFloat pw = layer.bounds.size.width * scale, ph = layer.bounds.size.height * scale;
+    CGFloat k = MIN(pw / w, ph / h);
+    if (k < 1.05) return CGSizeMake(w, h);   // (nearly) native already
+    return CGSizeMake(floor(w * k), floor(h * k));
+}
+// scales src into the drawable texture dst (through the gamma ramp when one is set); 0 when MetalFX can't
+static int fx_scale(id<MTLTexture> dst, id<MTLTexture> src);
 static uint32_t frame_no;
 static void commit_cmd(void);
 // per-frame cost counters (mtlr_frame_stats)
@@ -634,7 +657,7 @@ static void present_impl(int interval) {
     flush_uploads(cmd);
     {   // the drawable stays the game's resolution (window resizes and fullscreen scale it in the compositor)
         Tex *bt = tget(backbuf);
-        CGSize want = CGSizeMake(bt->d.width, bt->d.height);
+        CGSize want = fx_target(bt->d.width, bt->d.height);   // larger than the game's frame when MetalFX upscales it
         if (!CGSizeEqualToSize(layer.drawableSize, want)) layer.drawableSize = want;
     }
     {   // sync interval 0 (D3DPRESENT_INTERVAL_IMMEDIATE / vsync off): present as soon as rendered
@@ -647,7 +670,8 @@ static void present_impl(int interval) {
     if (!dr) { static int n; if (n++ < 5) rt_log("[mtl] present: no drawable (layer %p)", (__bridge void *)layer); }
     if (dr) {
         Tex *b = tget(backbuf);
-        if (gamma_on) gamma_to(dr.texture, b->tex);
+        if ((dr.texture.width > b->tex.width || dr.texture.height > b->tex.height) && fx_scale(dr.texture, b->tex)) {}
+        else if (gamma_on) gamma_to(dr.texture, b->tex);
         else if (dr.texture.width == b->tex.width && dr.texture.height == b->tex.height) {
             id<MTLBlitCommandEncoder> e = [cmd blitCommandEncoder];
             [e copyFromTexture:b->tex toTexture:dr.texture]; [e endEncoding];
@@ -661,6 +685,29 @@ static void present_impl(int interval) {
                                      dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[7], tex_live, tex_made, tex_freed);
     if (dbg[6] % 120 == 0 && draw_time_fwd()) { rt_log("[mtl] draw encoding: %.2f ms per frame", (double)draw_ns_take() / 120e6); }
     if (dbg[6] % 120 == 0) memset(dbg, 0, sizeof dbg);
+}
+static int fx_scale(id<MTLTexture> dst, id<MTLTexture> src) {
+    uint32_t iw = (uint32_t)src.width, ih = (uint32_t)src.height, ow = (uint32_t)dst.width, oh = (uint32_t)dst.height;
+    if (!fx || fx_iw != iw || fx_ih != ih || fx_ow != ow || fx_oh != oh) {
+        MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
+        d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = ow; d.outputHeight = oh;
+        d.colorTextureFormat = src.pixelFormat; d.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+        d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+        fx = [d newSpatialScalerWithDevice:dev];
+        fx_iw = iw; fx_ih = ih; fx_ow = ow; fx_oh = oh; fx_out = nil;
+        if (fx) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:ow height:oh mipmapped:NO];
+            td.usage = fx.outputTextureUsage | MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
+            fx_out = [dev newTextureWithDescriptor:td];
+        }
+        rt_log("[mtl] MetalFX upscaling %ux%u -> %ux%u%s", iw, ih, ow, oh, fx && fx_out ? "" : ": not available (plain stretch)");
+    }
+    if (!fx || !fx_out) return 0;
+    fx.colorTexture = src; fx.outputTexture = fx_out;
+    [fx encodeToCommandBuffer:cmd];
+    if (gamma_on) gamma_to(dst, fx_out);
+    else { id<MTLBlitCommandEncoder> e = [cmd blitCommandEncoder]; [e copyFromTexture:fx_out toTexture:dst]; [e endEncoding]; }
+    return 1;
 }
 // fences: a GPU sync point the CPU can poll (D3D event queries). Command buffers are numbered as committed.
 static uint64_t committed_seq, completed_seq;

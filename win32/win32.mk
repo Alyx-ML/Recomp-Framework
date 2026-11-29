@@ -29,7 +29,10 @@ CFLAGS    ?= -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) $(W32_INC)
 GEN_CFLAGS ?= -O2 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) -Wno-tautological-constant-out-of-range-compare $(W32_INC)
 
 TRANSLATE = $(PYTHON) $(W32)/tools/recomp_w32.py
-TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES))
+# CODE_PATCH: "address hex-bytes" lines written over the image before translating (code a DLL rewrites at run time;
+# RT_CODE_PATCHES=<file> records them)
+CODE_PATCH ?=
+TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH))
 
 # DLLs that ship with the game and are recompiled with it (their imports and exports bound at startup):
 #   MODULES    = Name.dll@0xBASE ...   in load order, dependencies first; each BASE far enough from the others for
@@ -75,8 +78,8 @@ $(BUILD)/$(MOD_GEN)/%.o: $(MOD_GEN)/%.c $(W32)/runtime/cpu32.h $(W32)/runtime/ta
 $(BUILD)/libmodules.a: $(MOD_OBJ)
 	rm -f $@; ar rcs $@ $^
 
-W32_RT_C ?= rt32.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c wmvcore.c xaudio2_9.c dsound.c winsock.c
-W32_RT_M ?= cocoa32.m mtl_render.m
+W32_RT_C ?= rt32.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c wmvcore.c xaudio2_9.c dsound.c winsock.c stubs32.c
+W32_RT_M ?= cocoa32.m mtl_render.m wininet.m
 # the Direct3D 9 backend: dxvk (default) runs the game's D3D9 calls on DXVK + KosmicKrisp through the d3d9 bridge, for
 # prototyping (RT_D3D9=metal switches to d3d9_metal.cpp at run time); metal builds only Direct3D 9 on Metal (no DXVK or
 # Vulkan in the build or the app; the game selects it with RT_D3D9=metal); none for a game with its own native renderer
@@ -123,7 +126,7 @@ $(BUILD)/game/%.o: %.c $(W32_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-FRAMEWORKS ?= -framework CoreFoundation -framework AppKit -framework QuartzCore -framework Metal -framework MetalKit \
+FRAMEWORKS ?= -framework CoreFoundation -framework AppKit -framework QuartzCore -framework Metal -framework MetalKit -framework MetalFX \
               -framework AudioToolbox -framework CoreAudio -framework GameController -framework CoreHaptics
 # The development binary (run straight from build/) carries an embedded Info.plist with the bundle identifier: macOS
 # keys per-app state by it, notably Metal's on-disk shader cache (<user cache dir>/<bundle id>/com.apple.metal). Without

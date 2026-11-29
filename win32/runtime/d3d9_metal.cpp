@@ -422,6 +422,7 @@ struct Query : Obj<DefQuery9> {
                 }
             }
         }
+        if (g_cap && type == D3DQUERYTYPE_OCCLUSION) rt_log("[cap] query %p read: %u (box %016llx)", (void *)this, (unsigned)v, (unsigned long long)key);
         if (data && n >= 4) memcpy(data, &v, 4);
         return S_OK;
     }
@@ -603,9 +604,17 @@ struct Device : Obj<DefDevice9> {
             static int n; if (n++ < 10) rt_log("[d3dm] draw without %s (fixed function is not supported)", !vs ? "a vertex shader" : !ps ? "a pixel shader" : "a declaration");
             return false;
         }
-        {   // debug: RT_D3DM_SKIP=<pixel shader hash>[,...] skips those draws
+        {   // debug: RT_D3DM_SKIP=<pixel shader hash>[,...] skips those draws; so does a file skip.txt in RT_SHOT_DIR,
+            // re-read twice a second (finding which shader draws something while the game runs)
             static const char *skip = (const char *)-1; if (skip == (const char *)-1) skip = getenv("RT_D3DM_SKIP");
-            if (skip) { char h[12]; snprintf(h, sizeof h, "%08x", ps->hash); if (strstr(skip, h)) return false; }
+            static char live[512]; static uint64_t live_frame;
+            if (const char *dir = getenv("RT_SHOT_DIR"); dir && g_frame_no - live_frame >= 30) {
+                live_frame = g_frame_no; char fn[1100]; snprintf(fn, sizeof fn, "%s/skip.txt", dir);
+                char prev[512]; memcpy(prev, live, sizeof prev); live[0] = 0;
+                if (FILE *f = fopen(fn, "r")) { size_t k = fread(live, 1, sizeof live - 1, f); live[k] = 0; fclose(f); }
+                if (strcmp(prev, live)) rt_log("[d3dm] skipping pixel shaders: %s", live[0] ? live : "(none)");
+            }
+            if (skip || live[0]) { char h[12]; snprintf(h, sizeof h, "%08x", ps->hash); if ((skip && strstr(skip, h)) || strstr(live, h)) return false; }
         }
         flush_state();
         uint64_t seq = mtlr_seq_now();
@@ -1334,7 +1343,9 @@ HRESULT Device::setup_output(D3DPRESENT_PARAMETERS *p) {
     rt_cocoa_set_fullscreen(hwnd, !p->Windowed);
     // exclusive fullscreen: Windows sizes the device window to the display mode. Without that BLR's window stayed
     // 960x540 (its client rect, cursor clip and mouse coordinates) while it ran at 1920x1080. Claude Opus - 2026-11-28
-    if (!p->Windowed) rt_wnd_set_client_size(hwnd, (int)p->BackBufferWidth, (int)p->BackBufferHeight);
+    // (windowed too: the Mac window shows the whole back buffer, and a game that asked for a larger back buffer than
+    // its window expects the window to have grown with it: BLR v1.40's menus)
+    rt_wnd_set_client_size(hwnd, (int)p->BackBufferWidth, (int)p->BackBufferHeight);
     mtlr_set_window(hwnd, (int)p->BackBufferWidth, (int)p->BackBufferHeight);
     if (backbuf) { backbuf->Release(); backbuf = nullptr; }
     backbuf = new Surface();

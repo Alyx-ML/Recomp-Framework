@@ -141,6 +141,11 @@ static void hud_apply(CAMetalLayer *l) {
 }
 - (BOOL)hud_key:(NSEvent *)e {
     NSEventModifierFlags m = e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    if (e.keyCode == 32 && m == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {   // 32: kVK_ANSI_U: MetalFX upscaling
+        extern int mtlr_fx_on;
+        if (!e.isARepeat) { mtlr_fx_on = mtlr_fx_on == 0; rt_log("[cocoa] MetalFX upscaling %s", mtlr_fx_on ? "on" : "off"); }
+        return YES;
+    }
     if (e.keyCode != 4 || m != (NSEventModifierFlagCommand | NSEventModifierFlagShift)) return NO;   // 4: kVK_ANSI_H
     if (!e.isARepeat) {
         if (hud_on < 0) hud_on = getenv("RT_METAL_HUD") != NULL;

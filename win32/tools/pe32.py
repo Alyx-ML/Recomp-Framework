@@ -17,7 +17,9 @@ class PE32:
         relocations are applied to the file bytes, so every absolute address the code and data hold is the new one."""
         self.path = path
         self.data = d = open(path, "rb").read()
+        PE32.last_reloc_vas = []
         if base is not None: self.data = d = self._rebase(d, base)
+        self.reloc_vas = PE32.last_reloc_vas   # where the relocations were applied (a rebased module only)
         e = struct.unpack_from("<I", d, 0x3C)[0]
         if d[e:e + 4] != b"PE\0\0": raise ValueError("not a PE file")
         nsec, = struct.unpack_from("<H", d, e + 6)
@@ -55,6 +57,7 @@ class PE32:
         o = e + 24
         old_base, = struct.unpack_from("<I", d, o + 28)
         delta = (new_base - old_base) & 0xFFFFFFFF
+        PE32.last_reloc_vas = []
         if not delta: return d
         nsec, = struct.unpack_from("<H", d, e + 6); optsz, = struct.unpack_from("<H", d, e + 20)
         secs = []
@@ -85,6 +88,7 @@ class PE32:
                 if fo is None: continue
                 v, = struct.unpack_from("<I", b, fo)
                 struct.pack_into("<I", b, fo, (v + delta) & 0xFFFFFFFF); n += 1
+                PE32.last_reloc_vas.append(new_base + page + off)
             p += bsize
         return bytes(b)
 

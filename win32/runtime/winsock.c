@@ -291,5 +291,40 @@ SHIM(wsock32_ord22, 2)  { return shutdown((int)ARG(0), (int)ARG(1)) ? fail() : 0
 SHIM(wsock32_ord51, 3)  { LAST_ERROR = 11001; return 0; }                            // gethostbyaddr: not resolved
 SHIM(wsock32_ord55, 2)  { LAST_ERROR = 11001; return 0; }                            // getservbyname
 #define WS2(n) void I_wsock32_ord##n(CPU *); void I_ws2_32_ord##n(CPU *c) { I_wsock32_ord##n(c); }
-WS2(1) WS2(2) WS2(3) WS2(4) WS2(7) WS2(8) WS2(9) WS2(10) WS2(13) WS2(14) WS2(15) WS2(16) WS2(17) WS2(19) WS2(20) WS2(21)
-WS2(22) WS2(23) WS2(51) WS2(52) WS2(55) WS2(111) WS2(112)
+WS2(1) WS2(2) WS2(3) WS2(4) WS2(5) WS2(6) WS2(7) WS2(8) WS2(9) WS2(13) WS2(14) WS2(15) WS2(16) WS2(17) WS2(18) WS2(19) WS2(20)
+WS2(21) WS2(22) WS2(23) WS2(51) WS2(52) WS2(55) WS2(57) WS2(111) WS2(112) WS2(151)
+// 10-12 differ: ws2_32 has ioctlsocket, inet_addr, inet_ntoa where wsock32 has inet_addr, inet_ntoa, ioctlsocket
+SHIM(wsock32_ord11, 1) {   // inet_ntoa(struct in_addr): a buffer of its own (per thread on Windows; one here)
+    static uint32_t buf; if (!buf) buf = gcalloc(1, 16);
+    uint32_t a = ARG(0); char t[16]; snprintf(t, sizeof t, "%u.%u.%u.%u", a & 255, a >> 8 & 255, a >> 16 & 255, a >> 24);
+    memcpy(G2H(buf), t, strlen(t) + 1); return buf;
+}
+void I_wsock32_ord10(CPU *); void I_wsock32_ord12(CPU *);
+void I_ws2_32_ord10(CPU *c) { I_wsock32_ord12(c); }
+void I_ws2_32_ord11(CPU *c) { I_wsock32_ord10(c); }
+void I_ws2_32_ord12(CPU *c) { I_wsock32_ord11(c); }
+// getaddrinfo / freeaddrinfo: the host's resolver, results as 32-bit ADDRINFOA lists (flags, family, socktype,
+// protocol, addrlen, canonname, addr, next) with sockaddr_in copied after each entry. Claude Opus - 2026-11-28
+SHIM(ws2_32_getaddrinfo, 4) {   // (node, service, hints, ADDRINFOA **result) -> 0 or a WSA error
+    struct addrinfo h, *res = NULL; memset(&h, 0, sizeof h);
+    if (ARG(2)) { h.ai_flags = (int)(rd32(ARG(2)) & 0x3); h.ai_family = (int)rd32(ARG(2) + 4) == 23 ? AF_INET6 : (int)rd32(ARG(2) + 4) == 2 ? AF_INET : AF_UNSPEC;
+                  h.ai_socktype = (int)rd32(ARG(2) + 8); h.ai_protocol = (int)rd32(ARG(2) + 12); }
+    if (h.ai_family == AF_UNSPEC) h.ai_family = AF_INET;   // IPv4 only: the guest's sockaddrs are IPv4
+    int r = getaddrinfo(ARG(0) ? STR(0) : NULL, ARG(1) ? STR(1) : NULL, &h, &res);
+    if (r) { wr32(ARG(3), 0); return 11001; }   // WSAHOST_NOT_FOUND
+    uint32_t first = 0, prev = 0;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        if (a->ai_family != AF_INET) continue;
+        uint32_t e = gcalloc(1, 32 + 16);
+        wr32(e + 4, 2); wr32(e + 8, (uint32_t)a->ai_socktype); wr32(e + 12, (uint32_t)a->ai_protocol); wr32(e + 16, 16);
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)a->ai_addr;
+        wr16(e + 32, 2); memcpy(G2H(e + 34), &sin->sin_port, 2); memcpy(G2H(e + 36), &sin->sin_addr, 4);
+        wr32(e + 24, e + 32);
+        if (prev) wr32(prev + 28, e); else first = e;
+        prev = e;
+    }
+    freeaddrinfo(res);
+    wr32(ARG(3), first);
+    return first ? 0 : 11001;
+}
+SHIM(ws2_32_freeaddrinfo, 1) { for (uint32_t e = ARG(0); e; ) { uint32_t n = rd32(e + 28); gfree(e); e = n; } return 0; }

@@ -324,14 +324,25 @@ static void bind_modules(void) {
         rt_bind_crt_data_tab(rt_modules[j]->imports, rt_modules[j]->nimports);
     }
 }
-static void attach_modules(CPU *c) {
-    for (int i = 0; rt_modules[i]; i++) {
-        const RtModule *m = rt_modules[i];
-        if (!m->entry || m->entry == m->base) continue;
-        uint32_t a[3] = {m->base, 1, 0};   // DLL_PROCESS_ATTACH
-        uint32_t r = guest_call(c, m->entry, 3, a);
-        rt_log("[rt] %s DllMain(PROCESS_ATTACH) -> %u", m->name, r);
+// DllMains run dependencies first, as Windows does: a DLL's static constructors may call into the DLLs it imports
+// (PhysXCore into cudart, whose CRT must be up first). Claude Opus - 2026-11-28
+static void attach_one(CPU *c, int i, uint8_t *state) {   // state: 0 not yet, 1 in progress (an import cycle), 2 done
+    if (state[i]) return;
+    state[i] = 1;
+    const RtModule *m = rt_modules[i];
+    for (int k = 0; k < m->nimports; k++) {
+        char dll[128]; snprintf(dll, sizeof dll, "%.*s", (int)strcspn(m->imports[k].name, "!"), m->imports[k].name);
+        for (int j = 0; rt_modules[j]; j++) if (j != i && name_is(dll, rt_modules[j]->name)) attach_one(c, j, state);
     }
+    state[i] = 2;
+    if (!m->entry || m->entry == m->base) return;
+    uint32_t a[3] = {m->base, 1, 0};   // DLL_PROCESS_ATTACH
+    uint32_t r = guest_call(c, m->entry, 3, a);
+    rt_log("[rt] %s DllMain(PROCESS_ATTACH) -> %u", m->name, r);
+}
+static void attach_modules(CPU *c) {
+    uint8_t state[256] = {0};
+    for (int i = 0; rt_modules[i] && i < 256; i++) attach_one(c, i, state);
 }
 static int mod_dispatch(CPU *c, uint32_t t) {   // an indirect call into a module's code
     const RtModule *m = mod_containing(t); if (!m) return 0;

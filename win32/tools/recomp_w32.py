@@ -13,7 +13,9 @@ codegen are carried over, with the i386 differences:
   - x87 compares set the status word (C.fsw) for the fnstsw ax / sahf / test ah idioms of 32-bit MSVC code.
 
 usage: recomp_w32.py ORIG.exe OUTDIR [--native FILE] [--patches FILE] [--probes FILE] [--only ADDR,...]
-       [--module NAME.dll --base HEX] [--via-iat DLL,DLL...]
+       [--module NAME.dll --base HEX] [--via-iat DLL,DLL...] [--code-patch FILE]
+  --code-patch FILE: lines "ADDR HEXBYTES" overwrite the image's bytes before translating: code a DLL rewrites at
+  run time (the runtime's RT_CODE_PATCHES records such changes)
   --patches FILE: lines "ADDR C code" replace the instruction at ADDR with C; "ADDR @call N_name" turns it into a
   call to the host native N_name (which reads ARG(i) and pops its own arguments, like an import shim)
                                      [--no-abi-trim] [--jobs N]
@@ -355,7 +357,13 @@ class FuncGen:
     def tail(self, t, frm):
         if t in self.tr.funcs:
             return "F_%x(c); return;" % t
+        if self.outside(t): return "call_ind(c, 0x%xu); return;" % t
         return "missing_func(c, 0x%xu, 0x%xu); return;" % (t, frm)
+
+    def outside(self, t):
+        """A target outside the image: code another module patched in (a proxy DLL's hook), found at run time."""
+        try: self.pe.off(t); return False
+        except KeyError: return True
 
     def goto(self, t, frm):
         return "goto L_%x;" % t if t in self.addrs else self.tail(t, frm)
@@ -370,6 +378,7 @@ class FuncGen:
             t = op.imm & 0xFFFFFFFF
             if t == nxt: e("PUSH(c, 0x%xu);" % nxt); return   # call $+5 ; pop reg  (get EIP)
             if t in self.tr.funcs: e("PUSH(c, 0x%xu); F_%x(c);" % (nxt, t))
+            elif self.outside(t): e("PUSH(c, 0x%xu); call_ind(c, 0x%xu);" % (nxt, t))
             else: e("PUSH(c, 0x%xu); missing_func(c, 0x%xu, 0x%xu);" % (nxt, t, i.address))
             return
         slot = self.iat_slot(op)
@@ -1220,8 +1229,19 @@ VIA_IAT = set()   # lower-case DLL names recompiled as modules: calls into them 
 
 
 class Translator:
-    def __init__(self, path, base=None):
+    def __init__(self, path, base=None, code_patch=None):
         self.pe = PE32(path, base)
+        if code_patch:   # bytes a DLL writes over the code at run time: translate the patched code
+            d = bytearray(self.pe.data); n = 0
+            for line in open(code_patch):
+                f = line.split("#")[0].split()
+                if len(f) != 2: continue
+                a, b = int(f[0], 16), bytes.fromhex(f[1])
+                for i, x in enumerate(b):
+                    o = self.pe.off(a + i)
+                    if o is not None: d[o] = x; n += 1
+            self.pe.data = bytes(d)
+            print("code patch: %d bytes from %s" % (n, code_patch))
         self.md = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_32)
         self.md.detail = True
         self.unsupported = collections.Counter()
@@ -1288,6 +1308,13 @@ class Translator:
                 words.append(v)
                 if pe.text_lo <= v < pe.text_hi and boundary(v): starts.add(v)
                 elif pe.text_lo <= v < pe.text_hi and v % 16 == 0 and pe.is_code(v): aligned.append((len(words) - 1, v))
+        # pointers the relocations name inside executable sections: Microsoft's own DLLs (msvcp90) merge .rdata into
+        # .text, so their initializer tables (_initterm) and vtables sit there and the scan above skips them
+        for site in pe.reloc_vas:
+            if not pe.is_code(site): continue
+            try: v = pe.u32(site)
+            except (KeyError, StopIteration): continue
+            if pe.text_lo <= v < pe.text_hi and v not in starts and boundary(v): starts.add(v)
         # an aligned code pointer next to known function pointers in the same table is a vtable entry too, even when
         # no padding precedes the function (it can follow the previous function's inline switch table). A weak start:
         # numeric tables hold such values by coincidence (Blacklight's 0x17acd2c: 0xfe2aa0 sits between a dec and its
@@ -1479,7 +1506,7 @@ def main():
     module = opt("--module")   # a DLL recompiled with the game: its own tables (rt_mod_<name>), no exe globals
     base = int(opt("--base"), 16) if opt("--base") else None
     if opt("--via-iat"): VIA_IAT.update(x.strip().lower() for x in opt("--via-iat").split(",") if x.strip())
-    TR = Translator(path, base)
+    TR = Translator(path, base, opt("--code-patch"))
     TR.funcs_list = TR.funcs
     TR.funcs = set(TR.funcs)
     order = TR.funcs_list if not only else only
