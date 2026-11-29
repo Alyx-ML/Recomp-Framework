@@ -1321,7 +1321,9 @@ struct Direct3D : Obj<Def9> {
     HRESULT STDMETHODCALLTYPE GetAdapterIdentifier(UINT a, DWORD, D3DADAPTER_IDENTIFIER9 *id) override {
         if (a || !id) return D3DERR_INVALIDCALL;
         memset(id, 0, sizeof *id);
-        snprintf(id->Driver, sizeof id->Driver, "%s", "d3d9.dll");
+        // the driver file an AMD card reports (AMD's 32-bit D3D9 user-mode driver): engines match it too (Fallout: New
+        // Vegas picks its shader package by its prefix: "ati", "nv", "ig"; anything else gets the generic SM2 package)
+        snprintf(id->Driver, sizeof id->Driver, "%s", "aticfx32.dll");
         snprintf(id->Description, sizeof id->Description, "%s", "AMD Radeon RX 6700 XT");
         snprintf(id->DeviceName, sizeof id->DeviceName, "%s", "\\\\.\\DISPLAY1");
         id->DriverVersion.QuadPart = 0x0006000E000A0000ull;   // 6.14.10.0

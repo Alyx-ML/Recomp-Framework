@@ -53,7 +53,9 @@ SHIM(ole32_CoCreateInstance, 5) {   // no COM servers: REGDB_E_CLASSNOTREG
         uint32_t gb = rt_dshow_create_graph();
         // hand back the interface asked for (riid = ARG(3)) through the graph's own QueryInterface
         uint32_t vt = rd32(gb), qi = rd32(vt), a[3] = {gb, ARG(3), ARG(4)};
-        return guest_call(c, qi, 3, a);
+        uint32_t hr = guest_call(c, qi, 3, a);
+        uint32_t r[1] = {gb}; guest_call(c, rd32(vt + 8), 1, r);   // drop the creation reference: the caller holds what QI gave
+        return hr;
     }
     if (g) rt_log("[ole32] CoCreateInstance {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} from 0x%x -> not registered",
                   *(uint32_t *)g, *(uint16_t *)(g + 4), *(uint16_t *)(g + 6), g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15], rd32(c->esp));

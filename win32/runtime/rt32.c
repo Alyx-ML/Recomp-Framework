@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <execinfo.h>
+#include <dlfcn.h>
 #include <strings.h>
 #include <ctype.h>
 
@@ -709,8 +710,46 @@ static void *hitch_main(void *arg) {
     }
     return NULL;
 }
+// Debugging: a file "threads.req" in RT_SHOT_DIR makes every guest thread log its call stack (host frames, which
+// name the translated guest functions F_<addr>), e.g. to see where a thread waits. Signal SIGUSR1, handled per thread.
+static pthread_t dump_pt[256]; static uint32_t dump_tid[256]; static int n_dump;
+static void dump_handler(int sig) {
+    (void)sig;
+    void *bt[28]; int n = backtrace(bt, 28);
+    char line[1400]; size_t o = 0;
+    RtThread *t = pthread_getspecific(thread_key);
+    o += (size_t)snprintf(line + o, sizeof line - o, "[threads] t%u:", t ? t->tid : 0);
+    for (int i = 2; i < n && o < sizeof line - 60; i++) {   // skip the handler and the signal trampoline
+        Dl_info d; if (!dladdr(bt[i], &d) || !d.dli_sname) continue;
+        if (!strncmp(d.dli_sname, "_sigtramp", 9)) continue;
+        o += (size_t)snprintf(line + o, sizeof line - o, " %s+%lx", d.dli_sname, (unsigned long)((char *)bt[i] - (char *)d.dli_saddr));
+    }
+    rt_log("%s", line);
+}
+static void *dump_watch(void *dir) {
+    char req[1100]; snprintf(req, sizeof req, "%s/threads.req", (const char *)dir);
+    for (;;) {
+        usleep(500000);
+        if (access(req, F_OK)) continue;
+        unlink(req);
+        rt_log("[threads] %d guest threads:", n_dump);
+        for (int i = 0; i < n_dump; i++) { pthread_kill(dump_pt[i], SIGUSR1); usleep(20000); }
+    }
+    return NULL;
+}
 void rt_thread_attach(RtThread *t) {
     pthread_setspecific(thread_key, t);
+    {
+        static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&mu);
+        if (n_dump < 256) { dump_pt[n_dump] = pthread_self(); dump_tid[n_dump] = t->tid; n_dump++; }
+        if (n_dump == 1 && getenv("RT_SHOT_DIR")) {
+            struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = dump_handler; sa.sa_flags = SA_RESTART;
+            sigaction(SIGUSR1, &sa, NULL);
+            pthread_t th; pthread_create(&th, NULL, dump_watch, (void *)getenv("RT_SHOT_DIR"));
+        }
+        pthread_mutex_unlock(&mu);
+    }
     if (getenv("RT_HITCH_TRACE")) {
         int i = n_hitch_threads++;
         if (i < 128) { hitch_threads[i] = pthread_self(); hitch_tids[i] = t->tid; } else n_hitch_threads = 128;
