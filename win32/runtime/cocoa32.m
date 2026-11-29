@@ -85,8 +85,8 @@ static int cursor_grabbed;   // (cursor_grab, below)
 static void cursor_apply(void);
 void rt_user32_capture_lost(void);
 // the game has hidden its cursor (play): user32 keeps its mouse capture then (see ReleaseCapture)
-static int cursor_count, cursor_null, cursor_fs;
-int rt_cocoa_mouse_grabbed(void) { return cursor_count < 0 || cursor_null || cursor_fs; }
+static int cursor_count, cursor_null, cursor_fs, cursor_excl;
+int rt_cocoa_mouse_grabbed(void) { return cursor_count < 0 || cursor_null || cursor_fs || cursor_excl; }
 @implementation RtView
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)wantsUpdateLayer { return YES; }
@@ -247,7 +247,7 @@ static void cursor_grab(int on) {
     } else { CGAssociateMouseAndMouseCursorPosition(true); rt_user32_capture_lost(); }
 }
 static void cursor_apply(void) {   // main thread: hidden while the game hides it (ShowCursor < 0 or SetCursor(NULL))
-    int hide = (cursor_count < 0 || cursor_null || cursor_fs) && NSApp.isActive;
+    int hide = (cursor_count < 0 || cursor_null || cursor_fs || cursor_excl) && NSApp.isActive;
     if (hide && !cursor_hidden) { [NSCursor hide]; cursor_hidden = 1; }
     else if (!hide && cursor_hidden) { [NSCursor unhide]; cursor_hidden = 0; }
     cursor_grab(cursor_hidden);
@@ -410,6 +410,12 @@ int rt_cocoa_show_cursor(int show) {
 // exclusive fullscreen (D3D9 Windowed = FALSE): Windows draws no system cursor over the game there
 void rt_cocoa_set_cursor_fullscreen(int on) {
     __atomic_store_n(&cursor_fs, on, __ATOMIC_SEQ_CST);
+    dispatch_async(dispatch_get_main_queue(), ^{ cursor_apply(); });
+}
+// a DirectInput mouse acquired in exclusive mode: Windows hides the system cursor (the game draws its own, e.g.
+// Fallout: New Vegas's menus)
+void rt_cocoa_set_cursor_exclusive(int on) {
+    if (__atomic_exchange_n(&cursor_excl, on, __ATOMIC_SEQ_CST) == on) return;
     dispatch_async(dispatch_get_main_queue(), ^{ cursor_apply(); });
 }
 // SetCursor: NULL hides the cursor over the game (the usual way games hide it); any cursor shows it

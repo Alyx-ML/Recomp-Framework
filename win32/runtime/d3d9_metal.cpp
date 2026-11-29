@@ -445,6 +445,13 @@ struct Device : Obj<DefDevice9> {
     Surface *rt[4] = {}; Surface *ds = nullptr;
     D3DVIEWPORT9 vp{}; RECT scissor{};
     VertexDecl *decl = nullptr; VertexShader *vs = nullptr; PixelShader *ps = nullptr;
+    // fixed function (SetFVF without shaders): a declaration and SM3 shaders made here for the FVF and texture stage 0
+    // (ff_shaders below), converted like any other shader. Pre-transformed (XYZRHW) vertices only for now: Fallout:
+    // New Vegas draws its Bink videos that way. c254/c255 hold the viewport mapping while such a draw runs.
+    DWORD fvf = 0; float vshadow[256][4] = {}; bool ff_consts_dirty = false;
+    DWORD tss[8][33] = {}; bool tss_init = false;
+    std::unordered_map<DWORD, VertexDecl *> ff_decls;
+    std::unordered_map<uint32_t, VertexShader *> ff_vss; std::unordered_map<uint32_t, PixelShader *> ff_pss;
     struct Stream { VertexBuffer *vb = nullptr; uint32_t off = 0, stride = 0, freq = 1; } streams[16];
     IndexBuffer *ib = nullptr;
     uint32_t bools[2][16] = {};
@@ -593,6 +600,130 @@ struct Device : Obj<DefDevice9> {
         }
     }
 
+    // ---- fixed function ----
+    void tss_defaults() {
+        if (tss_init) return;
+        tss_init = true;
+        for (int i = 0; i < 8; i++) {
+            tss[i][D3DTSS_COLOROP] = i ? D3DTOP_DISABLE : D3DTOP_MODULATE; tss[i][D3DTSS_ALPHAOP] = i ? D3DTOP_DISABLE : D3DTOP_SELECTARG1;
+            tss[i][D3DTSS_COLORARG1] = D3DTA_TEXTURE; tss[i][D3DTSS_COLORARG2] = D3DTA_CURRENT;
+            tss[i][D3DTSS_ALPHAARG1] = D3DTA_TEXTURE; tss[i][D3DTSS_ALPHAARG2] = D3DTA_CURRENT;
+            tss[i][D3DTSS_TEXCOORDINDEX] = (DWORD)i;
+        }
+    }
+    VertexDecl *ff_decl(DWORD f) {
+        auto it = ff_decls.find(f);
+        if (it != ff_decls.end()) return it->second;
+        std::vector<D3DVERTEXELEMENT9> e; WORD off = 0;
+        switch (f & D3DFVF_POSITION_MASK) {
+        case D3DFVF_XYZRHW: e.push_back({0, off, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITION, 0}); off += 16; break;
+        case D3DFVF_XYZ: e.push_back({0, off, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0}); off += 12; break;
+        default: off += (WORD)(12 + 4 * (((f & D3DFVF_POSITION_MASK) - D3DFVF_XYZB1) / 2 + 1)); break;   // XYZBn: weights (not drawn)
+        }
+        if (f & D3DFVF_NORMAL) { e.push_back({0, off, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_NORMAL, 0}); off += 12; }
+        if (f & D3DFVF_PSIZE) off += 4;
+        if (f & D3DFVF_DIFFUSE) { e.push_back({0, off, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0}); off += 4; }
+        if (f & D3DFVF_SPECULAR) { e.push_back({0, off, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 1}); off += 4; }
+        int ntex = (int)((f & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT);
+        for (int i = 0; i < ntex; i++) {
+            int fmt = (int)((f >> (16 + 2 * i)) & 3);   // D3DFVF_TEXTUREFORMAT2/3/4/1
+            static const BYTE type[4] = {D3DDECLTYPE_FLOAT2, D3DDECLTYPE_FLOAT3, D3DDECLTYPE_FLOAT4, D3DDECLTYPE_FLOAT1};
+            static const WORD size[4] = {8, 12, 16, 4};
+            e.push_back({0, off, type[fmt], 0, D3DDECLUSAGE_TEXCOORD, (BYTE)i}); off += size[fmt];
+        }
+        e.push_back({0xFF, 0, D3DDECLTYPE_UNUSED, 0, 0, 0});
+        IDirect3DVertexDeclaration9 *d = nullptr;
+        CreateVertexDeclaration(e.data(), &d);
+        return ff_decls[f] = static_cast<VertexDecl *>(d);
+    }
+    // SM3 token helpers (register types: 0 temp, 1 input, 2 const, 6 output, 8 color out, 10 sampler)
+    static uint32_t reg(uint32_t type, uint32_t n, uint32_t maskswz) { return 0x80000000u | ((type & 7) << 28) | (((type >> 3) & 3) << 11) | (maskswz << 16) | n; }
+    static void dcl(std::vector<uint32_t> &t, uint32_t usage, uint32_t r) { t.push_back(0x0200001Fu); t.push_back(usage); t.push_back(r); }
+    // vertex shader: inputs position (XYZRHW), [diffuse], [texcoord0] -> o0 clip position, [COLOR0], [TEXCOORD0]. Input
+    // and output registers are numbered without gaps (the pipeline maps vertex attributes by input register, which the
+    // converted shader numbers contiguously)
+    VertexShader *ff_vs(bool diff, bool tex) {
+        uint32_t key = (diff ? 1 : 0) | (tex ? 2 : 0);
+        auto it = ff_vss.find(key); if (it != ff_vss.end()) return it->second;
+        uint32_t rd = 1, rt = diff ? 2 : 1;
+        std::vector<uint32_t> t = {0xFFFE0300u};
+        dcl(t, 0x80000000u, reg(1, 0, 0xF));
+        if (diff) dcl(t, 0x8000000Au, reg(1, rd, 0xF));
+        if (tex) dcl(t, 0x80000005u, reg(1, rt, 0xF));
+        dcl(t, 0x80000000u, reg(6, 0, 0xF));
+        if (diff) dcl(t, 0x8000000Au, reg(6, rd, 0xF));
+        if (tex) dcl(t, 0x80000005u, reg(6, rt, 0xF));
+        // o0.xy = v0.xy * c254.xy + c254.zw; o0.z = v0.z; o0.w = 1 (c255.w)
+        t.insert(t.end(), {0x04000004u, reg(6, 0, 0x3), reg(1, 0, 0xE4), reg(2, 254, 0xE4), reg(2, 254, 0xEE)});
+        t.insert(t.end(), {0x02000001u, reg(6, 0, 0x4), reg(1, 0, 0xE4)});
+        t.insert(t.end(), {0x02000001u, reg(6, 0, 0x8), reg(2, 255, 0xE4)});
+        if (diff) t.insert(t.end(), {0x02000001u, reg(6, rd, 0xF), reg(1, rd, 0xE4)});
+        if (tex) t.insert(t.end(), {0x02000001u, reg(6, rt, 0xF), reg(1, rt, 0xE4)});
+        t.push_back(0x0000FFFFu);
+        IDirect3DVertexShader9 *v = nullptr; CreateVertexShader((const DWORD *)t.data(), &v);
+        return ff_vss[key] = static_cast<VertexShader *>(v);
+    }
+    // pixel shader for stage 0: each of color and alpha is one of 0 white, 1 diffuse, 2 texture, 3 texture x diffuse
+    PixelShader *ff_ps(int col, int alp, bool diff, bool tex) {
+        uint32_t key = (uint32_t)col | (uint32_t)alp << 2 | (diff ? 16 : 0) | (tex ? 32 : 0);
+        auto it = ff_pss.find(key); if (it != ff_pss.end()) return it->second;
+        uint32_t rd = 0, rt = diff ? 1 : 0;
+        std::vector<uint32_t> t = {0xFFFF0300u};
+        // def c0 = 1, 1, 1, 1
+        t.insert(t.end(), {0x05000051u, reg(2, 0, 0xF), 0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u});
+        if (diff) dcl(t, 0x8000000Au, reg(1, rd, 0xF));
+        if (tex) { dcl(t, 0x80000005u, reg(1, rt, 0xF)); t.insert(t.end(), {0x0200001Fu, 0x90000000u, reg(10, 0, 0xF)}); }
+        if (tex) t.insert(t.end(), {0x03000042u, reg(0, 0, 0xF), reg(1, rt, 0xE4), reg(10, 0, 0xE4)});   // texld r0, texcoord, s0
+        uint32_t dsrc = diff ? reg(1, rd, 0xE4) : reg(2, 0, 0xE4);   // diffuse, or white without one
+        auto term = [&](int k, uint32_t mask) {
+            if (k == 3 && tex) t.insert(t.end(), {0x03000005u, reg(0, 1, mask), reg(0, 0, 0xE4), dsrc});   // mul r1, r0, diffuse
+            else if (k >= 2 && tex) t.insert(t.end(), {0x02000001u, reg(0, 1, mask), reg(0, 0, 0xE4)});
+            else if (k == 0) t.insert(t.end(), {0x02000001u, reg(0, 1, mask), reg(2, 0, 0xE4)});
+            else t.insert(t.end(), {0x02000001u, reg(0, 1, mask), dsrc});
+        };
+        term(col, 0x7); term(alp, 0x8);
+        t.insert(t.end(), {0x02000001u, reg(8, 0, 0xF), reg(0, 1, 0xE4)});   // mov oC0, r1
+        t.push_back(0x0000FFFFu);
+        IDirect3DPixelShader9 *p = nullptr; CreatePixelShader((const DWORD *)t.data(), &p);
+        return ff_pss[key] = static_cast<PixelShader *>(p);
+    }
+    // one stage-0 operation (D3DTOP) on its two arguments -> 0 white, 1 diffuse, 2 texture, 3 texture x diffuse
+    static int ff_term(DWORD op, DWORD a1, DWORD a2, bool tex) {
+        auto arg = [&](DWORD a) -> int { switch (a & D3DTA_SELECTMASK) { case D3DTA_TEXTURE: return tex ? 2 : 0; case D3DTA_DIFFUSE: case D3DTA_CURRENT: return 1; default: return 0; } };
+        auto mul = [](int x, int y) -> int { if (!x) return y; if (!y) return x; return x == y ? x : 3; };
+        switch (op) {
+        case D3DTOP_DISABLE: return 1;
+        case D3DTOP_SELECTARG1: return arg(a1);
+        case D3DTOP_SELECTARG2: return arg(a2);
+        default: return mul(arg(a1), arg(a2));   // MODULATE and anything else: the product
+        }
+    }
+    bool ff_shaders(VertexShader **pvs, PixelShader **pps) {
+        if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW) {
+            static int n; if (n++ < 5) rt_log("[d3dm] fixed-function FVF 0x%lx: only pre-transformed (XYZRHW) vertices are drawn", (unsigned long)fvf);
+            return false;
+        }
+        tss_defaults();
+        bool diff = (fvf & D3DFVF_DIFFUSE) != 0, tex = ((fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT) > 0 && textures[0] != nullptr;
+        if (!*pvs) {
+            *pvs = ff_vs(diff, ((fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT) > 0);
+            float w = vp.Width ? (float)vp.Width : 1.f, h = vp.Height ? (float)vp.Height : 1.f;
+            // D3D9 pixel centers sit on integer coordinates: x maps to window x + 0.5
+            float c[8] = {2.f / w, -2.f / h, (0.5f - (float)vp.X) * 2.f / w - 1.f, 1.f - (0.5f - (float)vp.Y) * 2.f / h, 0, 0, 0, 1};
+            mtlr_set_consts(SM3_STAGE_VERTEX, 254, c, 2);
+            ff_consts_dirty = true;
+        }
+        if (!*pps) {
+            int col = ff_term(tss[0][D3DTSS_COLOROP], tss[0][D3DTSS_COLORARG1], tss[0][D3DTSS_COLORARG2], tex);
+            int alp = ff_term(tss[0][D3DTSS_ALPHAOP], tss[0][D3DTSS_ALPHAARG1], tss[0][D3DTSS_ALPHAARG2], tex);
+            *pps = ff_ps(col, alp, diff, tex);
+        }
+        static int n; if (n++ < 8) rt_log("[d3dm] fixed function: FVF 0x%lx, texture %s, stage 0 color op %lu alpha op %lu -> vs %08x ps %08x, viewport %lux%lu",
+                                         (unsigned long)fvf, tex ? "yes" : "no", (unsigned long)tss[0][D3DTSS_COLOROP], (unsigned long)tss[0][D3DTSS_ALPHAOP],
+                                         *pvs ? (*pvs)->hash : 0, *pps ? (*pps)->hash : 0, (unsigned long)vp.Width, (unsigned long)vp.Height);
+        return *pvs && *pps;
+    }
+
     // ---- draws ----
     static int mtl_prim(D3DPRIMITIVETYPE t) {
         switch (t) { case D3DPT_POINTLIST: return 0; case D3DPT_LINELIST: return 1; case D3DPT_LINESTRIP: return 2;
@@ -604,6 +735,9 @@ struct Device : Obj<DefDevice9> {
     }
     bool prepare(uint32_t *instances) {
         if (occ::flush && !occ::on) { occ::flush = false; mtlr_fence(); }   // a batch of occlusion queries ended: submit it
+        VertexShader *vs = this->vs; PixelShader *ps = this->ps;
+        if (fvf && decl && (!vs || !ps)) { if (!ff_shaders(&vs, &ps)) return false; }
+        else if (ff_consts_dirty) { mtlr_set_consts(SM3_STAGE_VERTEX, 254, vshadow[254], 2); ff_consts_dirty = false; }
         if (!vs || !ps || !decl) {
             static int n; if (n++ < 10) rt_log("[d3dm] draw without %s (fixed function is not supported)", !vs ? "a vertex shader" : !ps ? "a pixel shader" : "a declaration");
             return false;
@@ -982,15 +1116,19 @@ struct Device : Obj<DefDevice9> {
         *out = textures[i]; if (*out) (*out)->AddRef();
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE SetVertexDeclaration(IDirect3DVertexDeclaration9 *d) override { swap_ref(decl, static_cast<VertexDecl *>(d)); return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetVertexDeclaration(IDirect3DVertexDeclaration9 *d) override { fvf = 0; swap_ref(decl, static_cast<VertexDecl *>(d)); return S_OK; }
     HRESULT STDMETHODCALLTYPE GetVertexDeclaration(IDirect3DVertexDeclaration9 **out) override { if (!out) return D3DERR_INVALIDCALL; *out = decl; if (decl) decl->AddRef(); return S_OK; }
-    HRESULT STDMETHODCALLTYPE SetFVF(DWORD f) override { if (f) d3dm_unimpl("Device9::SetFVF (fixed-function vertex formats)"); return S_OK; }
-    HRESULT STDMETHODCALLTYPE GetFVF(DWORD *f) override { if (f) *f = 0; return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetFVF(DWORD f) override { fvf = f; if (f) swap_ref(decl, ff_decl(f)); return S_OK; }   // replaces the declaration, as in D3D9
+    HRESULT STDMETHODCALLTYPE GetFVF(DWORD *f) override { if (f) *f = fvf; return S_OK; }
     HRESULT STDMETHODCALLTYPE SetVertexShader(IDirect3DVertexShader9 *s) override { swap_ref(vs, static_cast<VertexShader *>(s)); return S_OK; }
     HRESULT STDMETHODCALLTYPE GetVertexShader(IDirect3DVertexShader9 **out) override { if (!out) return D3DERR_INVALIDCALL; *out = vs; if (vs) vs->AddRef(); return S_OK; }
     HRESULT STDMETHODCALLTYPE SetPixelShader(IDirect3DPixelShader9 *s) override { swap_ref(ps, static_cast<PixelShader *>(s)); return S_OK; }
     HRESULT STDMETHODCALLTYPE GetPixelShader(IDirect3DPixelShader9 **out) override { if (!out) return D3DERR_INVALIDCALL; *out = ps; if (ps) ps->AddRef(); return S_OK; }
-    HRESULT STDMETHODCALLTYPE SetVertexShaderConstantF(UINT r, const float *v, UINT n) override { if (!v || r + n > 256) return D3DERR_INVALIDCALL; mtlr_set_consts(SM3_STAGE_VERTEX, (int)r, v, (int)n); return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetVertexShaderConstantF(UINT r, const float *v, UINT n) override {
+        if (!v || r + n > 256) return D3DERR_INVALIDCALL;
+        memcpy(vshadow[r], v, n * 16);   // (a fixed-function draw borrows c254/c255 and puts them back from here)
+        mtlr_set_consts(SM3_STAGE_VERTEX, (int)r, v, (int)n); return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE SetPixelShaderConstantF(UINT r, const float *v, UINT n) override { if (!v || r + n > 224) return D3DERR_INVALIDCALL; mtlr_set_consts(SM3_STAGE_PIXEL, (int)r, v, (int)n); return S_OK; }
     HRESULT set_bools(int stage, UINT r, const WINBOOL *v, UINT n) {
         if (!v || r + n > 16) return D3DERR_INVALIDCALL;
@@ -1077,7 +1215,12 @@ struct Device : Obj<DefDevice9> {
     WINBOOL STDMETHODCALLTYPE ShowCursor(WINBOOL) override { return FALSE; }
     HRESULT STDMETHODCALLTYPE SetDialogBoxMode(WINBOOL) override { return S_OK; }
     // fixed-function state is recorded nowhere (shaders only): accepted so engines that set it at startup carry on
-    HRESULT STDMETHODCALLTYPE SetTextureStageState(DWORD, D3DTEXTURESTAGESTATETYPE, DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetTextureStageState(DWORD st, D3DTEXTURESTAGESTATETYPE t, DWORD v) override {
+        tss_defaults(); if (st < 8 && (DWORD)t < 33) tss[st][t] = v; return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetTextureStageState(DWORD st, D3DTEXTURESTAGESTATETYPE t, DWORD *v) override {
+        tss_defaults(); if (!v || st >= 8 || (DWORD)t >= 33) return D3DERR_INVALIDCALL; *v = tss[st][t]; return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE SetTransform(D3DTRANSFORMSTATETYPE, const D3DMATRIX *) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SetMaterial(const D3DMATERIAL9 *) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SetLight(DWORD, const D3DLIGHT9 *) override { return S_OK; }

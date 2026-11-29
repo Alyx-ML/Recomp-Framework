@@ -185,6 +185,19 @@ static uint32_t copy_level(uint32_t dst, uint32_t pitch, uint32_t slice_pitch, u
         }
     return src;
 }
+// R8G8B8 rows (B, G, R bytes) into X8R8G8B8 (B, G, R, 0xFF)
+static uint32_t copy_level_rgb24(uint32_t dst, uint32_t pitch, uint32_t slice_pitch, uint32_t src, uint32_t end,
+                                 uint32_t w, uint32_t nrows, uint32_t slices) {
+    for (uint32_t z = 0; z < slices; z++)
+        for (uint32_t r = 0; r < nrows; r++) {
+            uint8_t *o = G2H(dst + z * slice_pitch + r * pitch);
+            for (uint32_t x = 0; x < w; x++, src += 3) {
+                if (src + 3 > end) { o[4 * x] = o[4 * x + 1] = o[4 * x + 2] = 0; o[4 * x + 3] = 0xFF; continue; }
+                const uint8_t *i = G2H(src); o[4 * x] = i[0]; o[4 * x + 1] = i[1]; o[4 * x + 2] = i[2]; o[4 * x + 3] = 0xFF;
+            }
+        }
+    return src;
+}
 // kind: 0 texture, 1 cube texture, 2 volume texture; returns HRESULT, *out = the texture
 static uint32_t dds_load(CPU *c, uint32_t dev, uint32_t src, uint32_t n, int kind, uint32_t out) {
     DDSInfo d;
@@ -195,11 +208,13 @@ static uint32_t dds_load(CPU *c, uint32_t dev, uint32_t src, uint32_t n, int kin
     if (kind == 0 && d.cube) kind = 1;   // a cube map asked for as a plain texture: load it as the cube it is
     uint32_t rowbytes, nrows;
     if (!level_layout(d.fmt, d.w, d.h, &rowbytes, &nrows)) { rt_log("[d3dx] DDS format 0x%x: not supported", d.fmt); return D3DXERR_INVALIDDATA; }
+    // R8G8B8 (24-bit) is a format GPUs don't offer: D3DX loads it as X8R8G8B8, and so does this
+    uint32_t cfmt = d.fmt == 20 ? 22 : d.fmt;
     uint32_t pp = gmalloc(16), lr = gmalloc(16), a[12], hr, tex;
     wr32(pp, 0);
-    if (kind == 1) { a[1] = d.w; a[2] = d.mips; a[3] = 0; a[4] = d.fmt; a[5] = 1; a[6] = pp; a[7] = 0; hr = vcall(c, dev, 25, 8, a); }
-    else if (kind == 2) { a[1] = d.w; a[2] = d.h; a[3] = d.depth; a[4] = d.mips; a[5] = 0; a[6] = d.fmt; a[7] = 1; a[8] = pp; a[9] = 0; hr = vcall(c, dev, 24, 10, a); }
-    else { a[1] = d.w; a[2] = d.h; a[3] = d.mips; a[4] = 0; a[5] = d.fmt; a[6] = 1; a[7] = pp; a[8] = 0; hr = vcall(c, dev, 23, 9, a); }   // D3DPOOL_MANAGED
+    if (kind == 1) { a[1] = d.w; a[2] = d.mips; a[3] = 0; a[4] = cfmt; a[5] = 1; a[6] = pp; a[7] = 0; hr = vcall(c, dev, 25, 8, a); }
+    else if (kind == 2) { a[1] = d.w; a[2] = d.h; a[3] = d.depth; a[4] = d.mips; a[5] = 0; a[6] = cfmt; a[7] = 1; a[8] = pp; a[9] = 0; hr = vcall(c, dev, 24, 10, a); }
+    else { a[1] = d.w; a[2] = d.h; a[3] = d.mips; a[4] = 0; a[5] = cfmt; a[6] = 1; a[7] = pp; a[8] = 0; hr = vcall(c, dev, 23, 9, a); }   // D3DPOOL_MANAGED
     tex = rd32(pp);
     if (hr || !tex) { gfree(pp); gfree(lr); rt_log("[d3dx] CreateTexture %ux%u fmt 0x%x: 0x%x", d.w, d.h, d.fmt, hr); return hr ? hr : 0x8876086Cu; }
     uint32_t p = src + d.data_off, end = src + n, faces = kind == 1 ? 6 : 1;
@@ -213,7 +228,8 @@ static uint32_t dds_load(CPU *c, uint32_t dev, uint32_t src, uint32_t n, int kin
             else { a[1] = l; a[2] = lr; a[3] = 0; a[4] = 0; r = vcall(c, tex, 19, 5, a); }
             if (r) { p += rowbytes * nrows * dep; continue; }
             uint32_t pitch = rd32(lr), bits = kind == 2 ? rd32(lr + 8) : rd32(lr + 4), slice = kind == 2 ? rd32(lr + 4) : 0;
-            p = copy_level(bits, pitch, slice, p, end, rowbytes, nrows, dep);
+            if (cfmt != d.fmt) p = copy_level_rgb24(bits, pitch, slice, p, end, w ? w : 1, nrows, dep);
+            else p = copy_level(bits, pitch, slice, p, end, rowbytes, nrows, dep);
             if (kind == 1) { a[1] = f; a[2] = l; vcall(c, tex, 20, 3, a); } else { a[1] = l; vcall(c, tex, 20, 2, a); }
         }
     gfree(pp); gfree(lr);

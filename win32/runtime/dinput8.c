@@ -39,9 +39,16 @@ static KeyEv mq[1024]; static int mq_head, mq_tail;
 static int trace_buttons(void) { static int v = -1; if (v < 0) v = getenv("RT_TRACE_KEYS") != NULL; return v; }
 static void mouse_ev(uint32_t ofs, uint32_t data) {
     pthread_mutex_lock(&kmu);
-    int nt = (mq_tail + 1) & 1023;
-    if (nt != mq_head) { mq[mq_tail] = (KeyEv){(uint8_t)ofs, 0, data, kseq++}; mq_tail = nt; }
-    else { static int n; if (n++ < 20 || n % 1000 == 0) rt_log("[dinput] mouse queue full: event %u dropped (%d)", ofs, n); }
+    // motion on the same axis as the newest queued event adds to it (a game that reads the mouse through
+    // GetDeviceState drains this queue rarely or never: Fallout: New Vegas); when full, the oldest event goes, so
+    // what is queued is always the latest
+    int last = (mq_tail - 1) & 1023;
+    if (ofs < 12 && mq_head != mq_tail && mq[last].dik == ofs) { mq[last].time += data; mq[last].seq = kseq++; }
+    else {
+        int nt = (mq_tail + 1) & 1023;
+        if (nt == mq_head) mq_head = (mq_head + 1) & 1023;
+        mq[mq_tail] = (KeyEv){(uint8_t)ofs, 0, data, kseq++}; mq_tail = nt;
+    }
     pthread_mutex_unlock(&kmu);
     if (ofs >= 12 && trace_buttons()) rt_log("[dinput] mouse button %u %s", ofs - 12, data ? "down" : "up");
 }
@@ -53,6 +60,7 @@ typedef struct {
     ComObj base;
     int kind;            // 1 keyboard, 2 mouse
     int acquired;
+    uint32_t coop;       // SetCooperativeLevel flags (DISCL_EXCLUSIVE 1)
     uint32_t data_size;  // from SetDataFormat
     uint32_t buffer;     // DIPROP_BUFFERSIZE
 } DiDev;
@@ -80,8 +88,19 @@ static uint32_t dev_SetProperty(CPU *c, ComObj *s, const ComMethod *m) {
     if (M(1) == 1 && M(2)) d->buffer = rd32(M(2) + 16);
     return DI_OK;
 }
-static uint32_t dev_Acquire(CPU *c, ComObj *s, const ComMethod *m) { DiDev *d = (DiDev *)s; int was = d->acquired; d->acquired = 1; return was ? DI_NOEFFECT : DI_OK; }
-static uint32_t dev_Unacquire(CPU *c, ComObj *s, const ComMethod *m) { ((DiDev *)s)->acquired = 0; return DI_OK; }
+// an exclusive mouse hides the system cursor while acquired, as on Windows
+void rt_cocoa_set_cursor_exclusive(int on);
+static uint32_t dev_SetCooperativeLevel(CPU *c, ComObj *s, const ComMethod *m) { ((DiDev *)s)->coop = M(2); return DI_OK; }
+static uint32_t dev_Acquire(CPU *c, ComObj *s, const ComMethod *m) {
+    DiDev *d = (DiDev *)s; int was = d->acquired; d->acquired = 1;
+    if (d->kind == 2 && (d->coop & 1)) rt_cocoa_set_cursor_exclusive(1);
+    return was ? DI_NOEFFECT : DI_OK;
+}
+static uint32_t dev_Unacquire(CPU *c, ComObj *s, const ComMethod *m) {
+    DiDev *d = (DiDev *)s; d->acquired = 0;
+    if (d->kind == 2) rt_cocoa_set_cursor_exclusive(0);
+    return DI_OK;
+}
 static uint32_t dev_GetDeviceState(CPU *c, ComObj *s, const ComMethod *m) {
     DiDev *d = (DiDev *)s; uint32_t n = M(1), p = M(2);
     if (!p) return DIERR_INVALIDPARAM;
@@ -168,7 +187,7 @@ static const ComMethod didev_m[] = {
     DEV("GetCapabilities", 2, dev_GetCapabilities), DEV("EnumObjects", 4, dev_EnumObjects), DEV("GetProperty", 3, dev_GetProperty),
     DEV("SetProperty", 3, dev_SetProperty), DEV("Acquire", 1, dev_Acquire), DEV("Unacquire", 1, dev_Unacquire),
     DEV("GetDeviceState", 3, dev_GetDeviceState), DEV("GetDeviceData", 5, dev_GetDeviceData), DEV("SetDataFormat", 2, dev_SetDataFormat),
-    DEV("SetEventNotification", 2, dev_ok), DEV("SetCooperativeLevel", 3, dev_ok), DEVX("GetObjectInfo", 4, DIERR_UNSUPPORTED),
+    DEV("SetEventNotification", 2, dev_ok), DEV("SetCooperativeLevel", 3, dev_SetCooperativeLevel), DEVX("GetObjectInfo", 4, DIERR_UNSUPPORTED),
     DEV("GetDeviceInfo", 2, dev_GetDeviceInfo), DEV("RunControlPanel", 3, dev_ok), DEV("Initialize", 4, dev_ok),
     DEVX("CreateEffect", 5, DIERR_UNSUPPORTED), DEV("EnumEffects", 4, dev_ok), DEVX("GetEffectInfo", 3, DIERR_UNSUPPORTED),
     DEVX("GetForceFeedbackState", 2, DIERR_UNSUPPORTED), DEVX("SendForceFeedbackCommand", 2, DIERR_UNSUPPORTED),

@@ -1279,12 +1279,28 @@ class Translator:
             if byte_at(a - 3) != 0xC2: return False
             n = byte_at(a - 2) | byte_at(a - 1) << 8
             return n % 4 == 0 and n <= 0x100
+        # the multi-byte no-ops MSVC (and hand-written assembly such as Bink's) pad function ends with up to the next
+        # 16-byte boundary: lea esp,[esp+0] (7 and 4 bytes), lea ebx,[ebx+0], lea ecx,[ecx+0], lea esi,[esi+0],
+        # lea eax,[eax+0], mov edi,edi, nop
+        PADS = (b"\x8d\xa4\x24\x00\x00\x00\x00", b"\x8d\x9b\x00\x00\x00\x00", b"\x8d\x64\x24\x00", b"\x8d\x49\x00",
+                b"\x8d\x76\x00", b"\x8d\x40\x00", b"\x8b\xff", b"\x90")
+        def after_padding(a):
+            """a follows a run of multi-byte no-op padding that itself follows a ret / jmp: a function can start at a"""
+            p, n = a, 0
+            while n < 16:
+                for pad in PADS:
+                    try: blob = pe.read(p - len(pad), len(pad))
+                    except (KeyError, StopIteration): blob = b""
+                    if blob == pad: p -= len(pad); n += len(pad); break
+                else: break
+            return n > 0 and ends_flow(p)
         def boundary(a, weak_ok=True):
             if not pe.is_code(a): return False
             if a in codes: return True
             p = byte_at(a - 1)
             if a % 16 == 0 and p in (0xCC, 0xC3, 0x90) or (p == 0xCC and byte_at(a - 2) == 0xCC): return True
             if a % 16 == 0 and ret_imm(a): return True   # aligned, right after ret imm16 (no padding needed)
+            if a % 16 == 0 and byte_at(a - 1) in (0x00, 0xFF, 0x90) and after_padding(a): return True   # multi-byte no-op padding
             if a % 16 == 0 and pe.is_code(a - 4):   # aligned, right after the previous function's inline switch table
                 try:   # weak: the 4 bytes can as well be an instruction's immediate (cmp [x], offset function)
                     if pe.is_code(pe.u32(a - 4)):
