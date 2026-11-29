@@ -34,7 +34,10 @@ TRANSLATE = $(PYTHON) $(W32)/tools/recomp_w32.py
 CODE_PATCH ?=
 # FUNCS: "address size" lines, function starts known exactly (a decompilation's function list), see recomp_w32.py --funcs
 FUNCS ?=
-TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH)) $(if $(FUNCS),--funcs $(FUNCS))
+# HOOKS: "address C code" lines run before the instruction at that address (game fixes hooked into translated code;
+# same format as recomp_w32.py --probes)
+HOOKS ?=
+TRANSLATE_OPTS = $(if $(HOOKS),--probes $(HOOKS)) $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH)) $(if $(FUNCS),--funcs $(FUNCS))
 
 # DLLs that ship with the game and are recompiled with it (their imports and exports bound at startup):
 #   MODULES    = Name.dll@0xBASE ...   in load order, dependencies first; each BASE far enough from the others for
@@ -111,7 +114,7 @@ RT_OBJ  += $(BUILD)/w32/gamepad.o
 $(BUILD)/w32/gamepad.o: $(FW)/runtime/gamepad.m
 	@mkdir -p $(dir $@)
 	$(CC) -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -fobjc-arc -I$(FW)/runtime -c $< -o $@
-GAME_OBJ = $(patsubst %.c,$(BUILD)/game/%.o,$(GAME_SRC))
+GAME_OBJ = $(patsubst %.c,$(BUILD)/game/%.o,$(patsubst %.m,$(BUILD)/game/%.o,$(GAME_SRC)))
 $(BUILD)/w32/%.o: $(W32)/runtime/%.c $(W32_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -130,6 +133,9 @@ $(BUILD)/w32/%.o: $(W32)/runtime/%.cpp $(W32_HDR)
 $(BUILD)/game/%.o: %.c $(W32_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
+$(BUILD)/game/%.o: %.m $(W32_HDR)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
 
 FRAMEWORKS ?= -framework CoreFoundation -framework AppKit -framework QuartzCore -framework Metal -framework MetalKit -framework MetalFX \
               -framework AudioToolbox -framework AVFoundation -framework CoreAudio -framework GameController -framework CoreHaptics

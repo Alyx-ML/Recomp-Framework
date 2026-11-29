@@ -192,24 +192,29 @@ static id<MTLFunction> function(const Sm3ShaderInfo *s) {
     return f;
 }
 // a pixel function without its alpha test (function constant SM3_FC_ALPHA_TEST = false: no discard_fragment)
-static id<MTLFunction> function_no_alpha(const Sm3ShaderInfo *s) {
+// the pixel function specialized for its alpha test on or off (function constant SM3_FC_ALPHA_TEST): Metal can't build a
+// pipeline from a function that declares function constants without specializing it, optional ones included
+static NSMutableDictionary<NSString *, id<MTLFunction>> *with_alpha;
+static id<MTLFunction> function_alpha(const Sm3ShaderInfo *s, bool on) {
     id<MTLFunction> base = function(s);
     if (!base || ![base.functionConstantsDictionary objectForKey:@"rn_alpha_test_fc"]) return base;   // not guarded: as is
     NSString *k = @(s->function);
     pthread_mutex_lock(&shader_mu);
     if (!no_alpha) no_alpha = [NSMutableDictionary new];
-    id<MTLFunction> f = no_alpha[k];
+    if (!with_alpha) with_alpha = [NSMutableDictionary new];
+    NSMutableDictionary<NSString *, id<MTLFunction>> *cache = on ? with_alpha : no_alpha;
+    id<MTLFunction> f = cache[k];
     id<MTLLibrary> l = dyn_libs[k] ?: src_lib[k] ?: lib;
     NSString *qn = src_qual[k] ?: k;
     pthread_mutex_unlock(&shader_mu);
     if (f) return f;
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-    bool off = false;
-    [cv setConstantValue:&off type:MTLDataTypeBool atIndex:SM3_FC_ALPHA_TEST];
+    bool v = on;
+    [cv setConstantValue:&v type:MTLDataTypeBool atIndex:SM3_FC_ALPHA_TEST];
     NSError *e = nil;
     f = [l newFunctionWithName:qn constantValues:cv error:&e];
-    if (!f) { rt_log("[mtl] %s without alpha test: %s", s->function, e.localizedDescription.UTF8String); return base; }
-    pthread_mutex_lock(&shader_mu); no_alpha[k] = f; pthread_mutex_unlock(&shader_mu);
+    if (!f) { rt_log("[mtl] %s with alpha test %s: %s", s->function, on ? "on" : "off", e.localizedDescription.UTF8String); return base; }
+    pthread_mutex_lock(&shader_mu); cache[k] = f; pthread_mutex_unlock(&shader_mu);
     return f;
 }
 // a shader the build didn't convert: SM3 -> MSL (sm3msl), compiled in the background, kept in <data dir>/shader_cache;
@@ -856,7 +861,7 @@ static MTLRenderPipelineDescriptor *pso_desc(const PsoKey *k) {
     const Sm3ShaderInfo *vs = mtlr_shader_info(k->vs), *ps = mtlr_shader_info(k->ps);
     if (!vs || !ps) return nil;
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = function(vs); d.fragmentFunction = k->alpha_test ? function(ps) : function_no_alpha(ps);
+    d.vertexFunction = function(vs); d.fragmentFunction = function_alpha(ps, k->alpha_test);
     if (!d.vertexFunction || !d.fragmentFunction) return nil;
     {   // debug: RT_METAL_RED=1 (all) or =<vertex shader hash>[,...]: solid red pixel shader (shading vs geometry)
         const char *e = getenv("RT_METAL_RED");
