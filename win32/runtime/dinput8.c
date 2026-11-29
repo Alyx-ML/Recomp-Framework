@@ -31,6 +31,7 @@ void rt_dinput_key(uint8_t dik, int down) {
     if (nt != kq_head) { kq[kq_tail] = (KeyEv){dik, (uint8_t)(down ? 0x80 : 0), 0, kseq++}; kq_tail = nt; }
     pthread_mutex_unlock(&kmu);
 }
+int rt_dinput_key_down(int dik) { return dik >= 0 && dik < 256 && (dik_state[dik] & 0x80); }   // for game code (FNVX)
 
 // ---- mouse: buffered events (DIDEVICEOBJECTDATA with the DIMOUSESTATE offsets: X 0, Y 4, Z 8, buttons 12..);
 // Unreal Engine 3 reads the mouse only this way ----
