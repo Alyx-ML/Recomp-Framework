@@ -126,10 +126,12 @@ struct Surface : Obj<DefSurface9> {
     Texture *owner = nullptr;                     // the 2D or cube texture whose level this is (locks go to it)
     MtlTex tex = 0; D3DFORMAT format; uint32_t w, h, level = 0, face = 0, usage = 0, samples = 1; bool null_rt = false;
     bool owns = false;                            // standalone (depth surface, back buffer wrapper): destroys tex
+    bool scaled = false; uint32_t pw = 0, ph = 0;  // render scale: the GPU texture is pw x ph (w x h is what the game sees)
+    Surface *twin = nullptr;                      // render scale: this depth surface at the other scale (owned)
     bool matches(REFIID r) override { return r == __uuidof(IDirect3DSurface9) || r == __uuidof(IDirect3DResource9); }
     ULONG STDMETHODCALLTYPE AddRef() override { return container ? container->AddRef() : Obj::AddRef(); }
     ULONG STDMETHODCALLTYPE Release() override { return container ? container->Release() : Obj::Release(); }
-    ~Surface() override { if (owns && tex) mtlr_tex_destroy(tex); }
+    ~Surface() override { if (owns && tex) mtlr_tex_destroy(tex); if (twin) twin->Release(); }
     D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override { return D3DRTYPE_SURFACE; }
     HRESULT STDMETHODCALLTYPE GetDesc(D3DSURFACE_DESC *d) override {
         if (!d) return D3DERR_INVALIDCALL;
@@ -154,6 +156,7 @@ struct Lock2D { uint32_t guest = 0; uint32_t key = 0; int x, y, w, h; uint32_t p
 
 struct Texture : Obj<DefTexture9> {
     Device *dev; MtlTex tex = 0; D3DFORMAT format; Fmt f; uint32_t w, h, levels, usage; bool cube = false; bool managed = false;
+    bool scaled = false; uint32_t pw = 0, ph = 0;  // render scale (Device::scaled_size): level 0's GPU size
     std::vector<Surface *> surfaces;              // level (+ face * levels), made on first use
     std::vector<Lock2D> locks;
     std::vector<uint8_t> written;                 // per level (+ face * levels): has contents a lock must read back
@@ -444,6 +447,47 @@ struct Device : Obj<DefDevice9> {
     IDirect3DBaseTexture9 *textures[20] = {};
     Surface *rt[4] = {}; Surface *ds = nullptr;
     D3DVIEWPORT9 vp{}; RECT scissor{};
+    // render scale (RT_RENDER_SCALE, 0.5-1): render targets and depth surfaces the size of the back buffer (the 3D
+    // scene's) are made smaller on the GPU, and viewports, scissors and copies on them scaled to match; the game sees
+    // their full size. The back buffer stays full size, so whatever is drawn straight into it (the HUD, menus) stays
+    // sharp. The scene reaches the back buffer through a full-screen draw sampling a scaled target: the upscale.
+    float rscale = 1.f, scale_pending = 1.f;
+    bool scaled_size(uint32_t w, uint32_t h, DWORD usage, uint32_t *pw, uint32_t *ph) const {
+        *pw = w; *ph = h;
+        if (rscale >= 1.f || !(usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) || w != pp.BackBufferWidth || h != pp.BackBufferHeight) return false;
+        *pw = std::max(1u, (uint32_t)lroundf((float)w * rscale)); *ph = std::max(1u, (uint32_t)lroundf((float)h * rscale));
+        return true;
+    }
+    // the bound targets' scale (x, y): 1 unless they're scaled
+    void target_scale(float *kx, float *ky) const {
+        const Surface *s = rt[0] && !rt[0]->null_rt ? rt[0] : ds;
+        *kx = *ky = 1.f;
+        if (s && s->scaled && s->w && s->h) { *kx = (float)s->pw / (float)s->w; *ky = (float)s->ph / (float)s->h; }
+    }
+    void apply_viewport() {
+        float kx, ky; target_scale(&kx, &ky);
+        mtlr_set_viewport((float)vp.X * kx, (float)vp.Y * ky, (float)vp.Width * kx, (float)vp.Height * ky, vp.MinZ, vp.MaxZ);
+    }
+    // render scale: a scaled color target with a full-size depth surface (or the other way round) can't share a
+    // pass; such a pair gets the depth surface's twin at the color target's scale (Fallout: New Vegas draws the
+    // Pip-Boy screen into a screen-sized target with the back buffer's depth). The twin's contents are its own.
+    Surface *depth_for_targets() {
+        const Surface *c = rt[0] && !rt[0]->null_rt ? rt[0] : nullptr;
+        if (!ds || !c || ds->scaled == c->scaled || ds->w != c->w || ds->h != c->h) return ds;
+        if (!ds->twin || ds->twin->scaled != c->scaled) {
+            if (ds->twin) { ds->twin->Release(); ds->twin = nullptr; }
+            IDirect3DSurface9 *t = nullptr;
+            if (FAILED(standalone_surface(ds->w, ds->h, ds->format, D3DUSAGE_DEPTHSTENCIL, &t, ds->samples, c->scaled ? 1 : 0))) return ds;
+            ds->twin = static_cast<Surface *>(t);
+            static int n; if (n++ < 4) rt_log("[d3dm] render scale: %s depth twin %ux%u for a %s target", c->scaled ? "scaled" : "full-size", ds->twin->pw, ds->twin->ph, c->scaled ? "scaled" : "full-size");
+        }
+        return ds->twin;
+    }
+    static void scale_rect(const Surface *s, int r[4]) {
+        if (!s->scaled || !s->w || !s->h) return;
+        r[0] = (int)lroundf((float)r[0] * s->pw / s->w); r[2] = (int)lroundf((float)r[2] * s->pw / s->w);
+        r[1] = (int)lroundf((float)r[1] * s->ph / s->h); r[3] = (int)lroundf((float)r[3] * s->ph / s->h);
+    }
     VertexDecl *decl = nullptr; VertexShader *vs = nullptr; PixelShader *ps = nullptr;
     // fixed function (SetFVF without shaders): a declaration and SM3 shaders made here for the FVF and texture stage 0
     // (ff_shaders below), converted like any other shader. Pre-transformed (XYZRHW) vertices only for now: Fallout:
@@ -559,12 +603,15 @@ struct Device : Obj<DefDevice9> {
             for (int i = 0; i < 4; i++) if (rt[i] && !rt[i]->null_rt)
                 c[i] = MtlTarget{rt[i]->tex, (uint8_t)rt[i]->face, (uint8_t)rt[i]->level, (uint8_t)(rs[D3DRS_SRGBWRITEENABLE] ? 1 : 0)};
             MtlTarget d; memset(&d, 0, sizeof d);
-            if (ds) d = MtlTarget{ds->tex, (uint8_t)ds->face, (uint8_t)ds->level, 0};
+            if (Surface *z = depth_for_targets()) d = MtlTarget{z->tex, (uint8_t)z->face, (uint8_t)z->level, 0};
             mtlr_set_targets(c, d);
+            apply_viewport(); dirty_scissor = true;   // scaled targets or not: the viewport and scissor follow
         }
         if (dirty_scissor) {
             dirty_scissor = false;
-            if (rs[D3DRS_SCISSORTESTENABLE]) mtlr_set_scissor((int)scissor.left, (int)scissor.top, (int)(scissor.right - scissor.left), (int)(scissor.bottom - scissor.top));
+            float kx, ky; target_scale(&kx, &ky);
+            if (rs[D3DRS_SCISSORTESTENABLE]) mtlr_set_scissor((int)lroundf(scissor.left * kx), (int)lroundf(scissor.top * ky),
+                                                              (int)lroundf((scissor.right - scissor.left) * kx), (int)lroundf((scissor.bottom - scissor.top) * ky));
             else mtlr_set_scissor(0, 0, 16384, 16384);
         }
         if (dirty_samplers) {
@@ -896,6 +943,7 @@ struct Device : Obj<DefDevice9> {
             d.type = cube ? MTLR_TEX_CUBE : MTLR_TEX_2D; d.levels = (uint8_t)levels; d.samples = 1;
             d.usage = MTLR_USE_SAMPLE | ((usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) ? MTLR_USE_TARGET : 0);
             d.swizzle = f.swizzle; d.format = f.mtl; d.width = w; d.height = h; d.depth = 1;
+            if (!cube && levels == 1 && scaled_size(w, h, usage, &t->pw, &t->ph)) { t->scaled = true; d.width = t->pw; d.height = t->ph; }
             t->tex = mtlr_tex_create(&d);
             if (!t->tex) { delete t; return D3DERR_OUTOFVIDEOMEMORY; }
         }
@@ -923,7 +971,7 @@ struct Device : Obj<DefDevice9> {
         if (t == D3DMULTISAMPLE_NONMASKABLE) { int n = 2 << q; return (uint32_t)mtlr_max_samples(n); }
         return t >= 2 ? (uint32_t)mtlr_max_samples((int)t) : 1;
     }
-    HRESULT standalone_surface(UINT w, UINT h, D3DFORMAT format, DWORD usage, IDirect3DSurface9 **out, uint32_t samples = 1) {
+    HRESULT standalone_surface(UINT w, UINT h, D3DFORMAT format, DWORD usage, IDirect3DSurface9 **out, uint32_t samples = 1, int force_scale = -1) {
         if (!out) return D3DERR_INVALIDCALL;
         Fmt f = fmt_of(format);
         Surface *s = new Surface();
@@ -934,6 +982,9 @@ struct Device : Obj<DefDevice9> {
             MtlTexDesc d; memset(&d, 0, sizeof d);
             d.type = MTLR_TEX_2D; d.levels = 1; d.samples = (uint8_t)s->samples; d.usage = MTLR_USE_SAMPLE | MTLR_USE_TARGET;
             d.swizzle = f.swizzle; d.format = f.mtl; d.width = w; d.height = h; d.depth = 1;
+            s->pw = w; s->ph = h;
+            if (force_scale != 0 && (force_scale == 1 ? (s->pw = std::max(1u, (uint32_t)lroundf(w * rscale)), s->ph = std::max(1u, (uint32_t)lroundf(h * rscale)), true)
+                                                      : scaled_size(w, h, usage, &s->pw, &s->ph))) { s->scaled = true; d.width = s->pw; d.height = s->ph; }
             s->tex = mtlr_tex_create(&d);
             if (s->samples > 1) rt_log("[d3dm] %ux%u %s surface, %ux multisampled", w, h, (usage & D3DUSAGE_DEPTHSTENCIL) ? "depth" : "color", s->samples);
         }
@@ -962,6 +1013,7 @@ struct Device : Obj<DefDevice9> {
         int s4[4] = {0, 0, (int)a->w, (int)a->h}, d4[4] = {0, 0, (int)b->w, (int)b->h};
         if (sr) { s4[0] = (int)sr->left; s4[1] = (int)sr->top; s4[2] = (int)sr->right; s4[3] = (int)sr->bottom; }
         if (dr) { d4[0] = (int)dr->left; d4[1] = (int)dr->top; d4[2] = (int)dr->right; d4[3] = (int)dr->bottom; }
+        scale_rect(a, s4); scale_rect(b, d4);
         static int n; if (n++ < 4 || n % 20000 == 0)
             rt_log("[d3dm] StretchRect %ux%u (%ux) -> %ux%u: %s (%d so far)", a->w, a->h, a->samples, b->w, b->h, a->samples > 1 ? "resolve" : "copy", n);
         if (a->samples > 1) mtlr_resolve(a->tex, s4, b->tex, d4);
@@ -985,8 +1037,9 @@ struct Device : Obj<DefDevice9> {
         Surface *a = static_cast<Surface *>(src), *b = static_cast<Surface *>(dst);
         if (!a || !b || !a->tex || !b->tex) return D3DERR_INVALIDCALL;
         int s4[4] = {0, 0, (int)a->w, (int)a->h}, d4[4] = {0, 0, (int)b->w, (int)b->h};
+        scale_rect(a, s4); scale_rect(b, d4);
         if (a->samples > 1) mtlr_resolve(a->tex, s4, b->tex, d4);
-        else mtlr_copy(a->tex, s4, b->tex, d4, false);
+        else mtlr_copy(a->tex, s4, b->tex, d4, a->scaled != b->scaled);
         if (b->owner) {
             uint32_t sk = b->level + b->face * b->owner->levels;
             if (sk < b->owner->written.size()) b->owner->written[sk] = 1;
@@ -1086,7 +1139,7 @@ struct Device : Obj<DefDevice9> {
     HRESULT STDMETHODCALLTYPE SetViewport(const D3DVIEWPORT9 *v) override {
         if (!v) return D3DERR_INVALIDCALL;
         vp = *v;
-        mtlr_set_viewport((float)v->X, (float)v->Y, (float)v->Width, (float)v->Height, v->MinZ, v->MaxZ);
+        apply_viewport();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetViewport(D3DVIEWPORT9 *v) override { if (!v) return D3DERR_INVALIDCALL; *v = vp; return S_OK; }
@@ -1263,6 +1316,7 @@ Surface *Texture::surface(uint32_t face, uint32_t l) {
         Surface *s = new Surface();
         s->dev = dev; s->container = this; s->owner = this; s->tex = tex; s->format = format; s->w = lw(l); s->h = lh(l); s->level = l; s->face = face;
         s->usage = usage; s->null_rt = (uint32_t)format == FCC_NULL;
+        s->scaled = scaled && l == 0; s->pw = s->scaled ? pw : s->w; s->ph = s->scaled ? ph : s->h;
         surfaces[k] = s;
     }
     return surfaces[k];
@@ -1536,6 +1590,11 @@ HRESULT Device::setup_output(D3DPRESENT_PARAMETERS *p) {
     backbuf->dev = this; backbuf->tex = mtlr_backbuffer(); backbuf->format = p->BackBufferFormat; backbuf->w = p->BackBufferWidth; backbuf->h = p->BackBufferHeight;
     backbuf->usage = D3DUSAGE_RENDERTARGET;   // not owned: mtl_render's back buffer
     if (msbuf) { msbuf->Release(); msbuf = nullptr; }
+    // the render scale; the back buffer's own surfaces (multisampled buffer, auto depth) stay full size
+    { const char *e = getenv("RT_RENDER_SCALE"); float k = e ? (float)atof(e) : 1.f; rscale = 1.f;
+      float want = k >= 0.5f && k < 1.f ? k : 1.f;
+      if (want < 1.f) rt_log("[d3dm] render scale %.2f: the scene renders at %ux%u", want, (unsigned)lroundf(p->BackBufferWidth * want), (unsigned)lroundf(p->BackBufferHeight * want));
+      scale_pending = want; }
     uint32_t samples = samples_of(p->MultiSampleType, p->MultiSampleQuality);
     if (samples > 1) {   // a multisampled back buffer: the game draws into it, Present resolves it into mtl_render's
         IDirect3DSurface9 *s = nullptr;
@@ -1548,6 +1607,7 @@ HRESULT Device::setup_output(D3DPRESENT_PARAMETERS *p) {
         IDirect3DSurface9 *s = nullptr;
         if (SUCCEEDED(standalone_surface(p->BackBufferWidth, p->BackBufferHeight, p->AutoDepthStencilFormat, D3DUSAGE_DEPTHSTENCIL, &s, samples))) autodepth = static_cast<Surface *>(s);
     }
+    rscale = scale_pending;
     SetRenderTarget(0, backbuf);
     for (int i = 1; i < 4; i++) SetRenderTarget((DWORD)i, nullptr);
     SetDepthStencilSurface(autodepth);

@@ -214,7 +214,24 @@ static void hud_apply(CAMetalLayer *l) {
 - (void)mouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
-- (void)scrollWheel:(NSEvent *)e { int dz = (int)(e.scrollingDeltaY * 40); __atomic_add_fetch(&rt_mouse_dz, dz, __ATOMIC_RELAXED); rt_dinput_mouse_wheel(dz); }
+// the wheel as Windows reports it: 120 per notch (WHEEL_DELTA). A wheel mouse: one notch per click (macOS accelerates
+// its deltas: scaled, a quick spin was hundreds of notches). A trackpad or Magic Mouse: a notch per 10 points of
+// finger travel, and no inertia (its momentum events kept zooming Fallout: New Vegas's map after the fingers lifted,
+// and bounced back at the end). The direction is the system's (natural scrolling included).
+- (void)scrollWheel:(NSEvent *)e {
+    static double acc;
+    if (e.momentumPhase != NSEventPhaseNone) return;
+    if (e.phase == NSEventPhaseBegan) acc = 0;
+    double d = e.scrollingDeltaY;
+    int notches;
+    if (e.hasPreciseScrollingDeltas) {
+        if ((d > 0 && acc < 0) || (d < 0 && acc > 0)) acc = 0;   // reversed: start over
+        acc += d; notches = (int)(acc / 10.0); acc -= notches * 10.0;
+    } else notches = d > 0 ? 1 : d < 0 ? -1 : 0;
+    if (!notches) return;
+    int dz = notches * 120;
+    __atomic_add_fetch(&rt_mouse_dz, dz, __ATOMIC_RELAXED); rt_dinput_mouse_wheel(dz);
+}
 - (void)mouseDown:(NSEvent *)e { if (!cursor_grabbed) cursor_apply(); rt_keys[1] = 1; rt_dinput_mouse_button(0, 1); [self mouse:e msg:0x0201]; }
 - (void)mouseUp:(NSEvent *)e { rt_keys[1] = 0; rt_dinput_mouse_button(0, 0); [self mouse:e msg:0x0202]; }
 - (void)rightMouseDown:(NSEvent *)e { rt_keys[2] = 1; rt_dinput_mouse_button(1, 1); [self mouse:e msg:0x0204]; }
