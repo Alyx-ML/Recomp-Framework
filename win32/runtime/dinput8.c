@@ -47,6 +47,18 @@ void rt_dinput_key_control(int key, int what, int on) {   // what: 0 hold, 1 tap
     pthread_mutex_unlock(&kmu);
 }
 int rt_dinput_key_disabled(int key) { return key >= 0 && key < 264 && key_off[key]; }
+// a key's state as scripts ask for it (NVSE's IsKeyPressed flags): 1 what the game sees (the user's keys and the
+// script's held and tapped ones, less the disabled), 2 the user's own, 4 the script's held and tapped ones; 8 and 16
+// count a disabled key as it would be if it weren't (user, script disabled: one switch here)
+int rt_dinput_key_state(int key, int flags) {
+    if (key < 0 || key >= 264) return 0;
+    static const int mb[] = {1, 2, 4, 3, 5, 6, 7, 8};
+    int user = key < 256 ? (dik_state[key] & 0x80) != 0 : rt_keys[mb[key - 256]] != 0;
+    int ins = key_hold[key] || key_tap[key];
+    int off = key_off[key] && !(flags & 0x18);
+    if (!flags) flags = 1;
+    return ((flags & 1) && (user || ins) && !off) || ((flags & 2) && user) || ((flags & 4) && ins);
+}
 
 // ---- mouse: buffered events (DIDEVICEOBJECTDATA with the DIMOUSESTATE offsets: X 0, Y 4, Z 8, buttons 12..);
 // Unreal Engine 3 reads the mouse only this way ----
