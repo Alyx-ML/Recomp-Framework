@@ -1,8 +1,9 @@
 # Recomp-Framework
 
-A static recompilation framework for running games natively on Apple Silicon Macs. It has two targets:
+A static recompilation framework for running games natively on Apple Silicon Macs. It has three targets:
 
 - **Windows x86-64**: the 64-bit Windows release of a game (PE executables and DLLs), with Vulkan or OpenGL graphics.
+- **32-bit Windows** (`win32/`): Direct3D 9 era games (i386 PE executables and DLLs), with Direct3D 9 on Metal.
 - **32-bit Intel Mac** (`mac32/`): Mac games built for 32-bit Intel Macs (2006–2019), which stopped running when
   macOS dropped 32-bit support in Catalina (i386 Mach-O, OpenGL).
 
@@ -242,13 +243,38 @@ A separate translator and runtime for i386 Mach-O executables. Games link agains
 
 A translator and runtime for i386 PE executables (Direct3D 9 era games, e.g. Unreal Engine 3), sharing the approach
 of the x86-64 pipeline: guest memory is a 4 GiB reservation, Win32 APIs are native shims (`win32/runtime/`), and DLLs
-the game ships (PhysX, Ogg Vorbis, OpenSSL…) are translated as modules alongside the executable.
+the game ships (PhysX, Ogg Vorbis, Bink, OpenSSL…) are translated as modules alongside the executable.
+
+This branch (`fnv-win32`) is the one the Fallout: New Vegas port builds against
+([fnv_decomp_recomp](https://github.com/bmbowdish/fnv_decomp_recomp), `recomp/fnv`, where this repository is a
+submodule). Games ported on this target so far: Blacklight: Retribution (BLR Classic, Unreal Engine 3) and Fallout:
+New Vegas (Gamebryo).
+
+A game project is a Makefile that sets a few variables and includes `win32/win32.mk`; its targets are `gen`
+(translate), `boot` (build the binary), `app` (build the `.app`) and `runtime` (compile check without the game).
+`make gen` needs Python 3 with `capstone`.
+
+| Variable | |
+|---|---|
+| `GAME_EXE`, `APP_NAME`, `GAME_SRC` | The game's executable (32-bit PE, DRM removed), the app's name, the game's own sources (C or Objective-C): `main()` with the settings, `rt_init`, `rt_run` |
+| `MODULE_DIR`, `MODULES` | DLLs the game ships, translated with it: `name.dll@base` in dependency order |
+| `D3D9_BACKEND=metal` | Build with the Metal renderer only (no DXVK, no Vulkan in the app) |
+| `FUNCS` | `address size` lines: function starts known exactly, for example a decompilation's function list (`recomp_w32.py --funcs`) |
+| `NATIVE` | `address name` lines: guest functions replaced by native ones |
+| `PATCHES` | `address code` lines: guest instructions replaced by C |
+| `HOOKS` | `address code` lines: C run before the instruction at that address (game fixes hooked into translated code) |
+| `CODE_PATCH` | `address hex-bytes` lines written over the image before translating (code a DLL rewrites at run time) |
 
 | Area | |
 |---|---|
 | Direct3D 9 | `d3d9_metal.cpp` + `mtl_render.m`: a Direct3D 9 device on Metal (`D3D9_BACKEND=metal`, or `RT_D3D9=metal` in a DXVK build), with SM3 shaders converted by `sm3msl` (dxbc-spirv + SPIRV-Cross) and cached as Metal libraries and a pipeline archive; or DXVK on KosmicKrisp (`d3d9_dxvk.cpp`). `d3d9_bridge.cpp` turns the 32-bit guest's COM calls into either backend's |
 | Input | `user32.c` (window, cursor, capture), `dinput8.c` (buffered keyboard and mouse), `cocoa32.m` (the Cocoa host: window, fullscreen, mouse grab, Metal HUD) |
-| Audio | `dsound.c`: DirectSound 8 buffers mixed on CoreAudio |
+| Direct3DX 9 | `d3dx9.c`: the D3DX 9 functions games import (math and helpers) |
+| Audio | `dsound.c`: DirectSound 8 buffers mixed on CoreAudio; `xaudio2_9.c`; `mmio.c` (wave files) |
+| Video, music | `dshow.m`: DirectShow graphs played through AVFoundation (music); Bink through the game's own `binkw32.dll`, translated as a module |
+| Memory | `gheap.c`: the guest heap on mimalloc (`RT_HEAP_MB`, default 1536) |
+| Controllers | `runtime/gamepad.m`: GameController as XInput, shared with the 64-bit runtime |
+| Scripted input | `dinput8.c`: `rt_dinput_key_control` (hold, tap or disable a key), `rt_dinput_key_state` and `rt_dinput_key_down` (a key's state as the game, the user or a script set it), for a game's own script layer |
 | Steam, network | `steam32.c` (Steamworks SDK 1.41 flat API), `winsock.c` |
 
 Settings of the Metal renderer:
@@ -261,6 +287,11 @@ Settings of the Metal renderer:
 | `RT_METAL_FRAMES=1..3` | Frames the CPU may queue ahead of the GPU (default 2) |
 | `RT_METALFX=0` | No MetalFX upscaling (on by default when the game renders below the window's pixel size; Cmd+Shift+U toggles it) |
 | `RT_D3DM_NOVSYNC=1` | Present without waiting for the display |
+| `RT_RENDER_SCALE=0..1` | Render the scene below the window's pixel size and upscale it with MetalFX (temporal by default; `RT_TAA=0` for spatial) |
+| `RT_FORCE_AF=n` | Anisotropic filtering forced to n |
+| `RT_BACKGROUND=1` | Keep the game running while its window is not in front (automated test runs) |
+| `RT_NO_MOUSE_GRAB=1` | Do not capture the mouse |
+| `RT_MSL_DUMP` | Dump the converted Metal shaders |
 | `RT_METAL_HUD=1` | Start with Metal's performance HUD shown (Cmd+Shift+H toggles it; `RT_NO_METAL_HUD=1` disables it) |
 | `RT_METAL_NO_AUTOCACHE`, `RT_METAL_NO_ARCHIVE`, `RT_METAL_NO_STATE_CACHE`, `RT_METAL_FULL_CONSTS` | Turn off the shader cache build, the pipeline archive, the encoder state cache, per-shader constant uploads |
 | `RT_SHOT_DIR=dir` | Debug requests: a file `bb.req` / `rts.req` / `frame.req` there dumps the back buffer, all render targets, or logs the next frame's draws |
