@@ -293,6 +293,11 @@ struct IndexBuffer : Buffer<DefIndexBuffer9, D3DRTYPE_INDEXBUFFER> {
 
 struct VertexDecl : Obj<DefVertexDeclaration9> {
     Device *dev; std::vector<D3DVERTEXELEMENT9> els; uint32_t layout = 0;
+    int bones = -1;   // bone weights or indices among its elements (an animated, skinned mesh): -1 not looked at yet
+    bool has_bones() {
+        if (bones < 0) { bones = 0; for (auto &e : els) if (e.Stream != 0xFF && (e.Usage == D3DDECLUSAGE_BLENDWEIGHT || e.Usage == D3DDECLUSAGE_BLENDINDICES)) bones = 1; }
+        return bones != 0;
+    }
     bool matches(REFIID r) override { return r == __uuidof(IDirect3DVertexDeclaration9); }
     HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **out) override;
     HRESULT STDMETHODCALLTYPE GetDeclaration(D3DVERTEXELEMENT9 *e, UINT *n) override {
@@ -464,6 +469,11 @@ struct Device : Obj<DefDevice9> {
     // the viewport, on draws into scaled targets with a depth buffer: the scene, not full-screen post passes) and the
     // depth buffer those draws used
     bool taa = false; float jit_x = 0, jit_y = 0; MtlTex scene_depth = 0;
+    // temporal upscaling's reactive mask: skinned meshes (animated characters) drawn into the scene with stencil off
+    // set stencil bit 0x80 where they pass the depth test; mtl_render's motion kernel turns that bit into the mask
+    // (MetalFX then favours this frame there: motion vectors come from the camera, wrong for what moves by itself).
+    // The game leaves stencil off in the scene; a draw that turns it on keeps its own state. RT_TAA_REACTIVE=0: off.
+    bool mark_skin = false;
     int taa_sx = 1, taa_sy = 1, taa_mvjit = 1, taa_world_cam = 1;
     int force_af = -1;   // forced anisotropic filtering (RT_FORCE_AF; taa.cfg af=)
     // added to temporal upscaling's mip bias (RT_TAA_MIPBIAS; taa.cfg mipbias=): -0.9 more, about -1.3 at 77%, chosen
@@ -611,6 +621,11 @@ struct Device : Obj<DefDevice9> {
                 ? MtlStencilFace{sop(rs[D3DRS_CCW_STENCILFAIL]), sop(rs[D3DRS_CCW_STENCILZFAIL]), sop(rs[D3DRS_CCW_STENCILPASS]), cmp(rs[D3DRS_CCW_STENCILFUNC])}
                 : d.front;
             d.read_mask = (uint8_t)rs[D3DRS_STENCILMASK]; d.write_mask = (uint8_t)rs[D3DRS_STENCILWRITEMASK]; d.ref = (uint8_t)rs[D3DRS_STENCILREF];
+            if (mark_skin && !d.stencil) {   // the reactive mask's bit (see mark_skin)
+                d.stencil = 1;
+                d.front = d.back = MtlStencilFace{sop(D3DSTENCILOP_KEEP), sop(D3DSTENCILOP_KEEP), sop(D3DSTENCILOP_REPLACE), cmp(D3DCMP_ALWAYS)};
+                d.read_mask = 0; d.write_mask = 0x80; d.ref = 0x80;
+            }
             mtlr_set_depth_stencil(&d);
         }
         if (dirty_rs) {
@@ -856,7 +871,29 @@ struct Device : Obj<DefDevice9> {
             }
             if (skip || live[0]) { char h[12]; snprintf(h, sizeof h, "%08x", ps->hash); if ((skip && strstr(skip, h)) || strstr(live, h)) return false; }
         }
+        {   // the reactive mask's stencil bit for skinned draws into the scene (mark_skin)
+            static int on = -1; if (on < 0) { const char *e = getenv("RT_TAA_REACTIVE"); on = !(e && *e == '0'); }
+            bool want = on && taa && ds && ds->scaled && !rs[D3DRS_STENCILENABLE] && decl->has_bones();
+            if (want != mark_skin) { mark_skin = want; dirty_ds = true; }
+        }
         flush_state();
+        {   // debug: RT_TRACE_SKIN=1, every 300 frames: draws into the scaled scene (its depth), those with bone weights in
+            // their vertex declaration (animated characters), and those with stencil on (is stencil free for a mask?)
+            static int on = -1; if (on < 0) on = getenv("RT_TRACE_SKIN") != nullptr;
+            if (on) {
+                static uint64_t f0, scene, skin, sten, skin_sten, other_sten;
+                bool sc = ds && ds->scaled, sk = false;
+                for (auto &e : decl->els) if (e.Stream != 0xFF && (e.Usage == D3DDECLUSAGE_BLENDWEIGHT || e.Usage == D3DDECLUSAGE_BLENDINDICES)) sk = true;
+                bool st = rs[D3DRS_STENCILENABLE] != 0;
+                if (sc) { scene++; skin += sk; sten += st; skin_sten += sk && st; } else other_sten += st;
+                if (g_frame_no - f0 >= 300) {
+                    rt_log("[d3dm] skin trace, %llu frames: scene draws %llu, with bone weights %llu, with stencil %llu (bone weights and stencil %llu); stencil outside the scene %llu",
+                           (unsigned long long)(g_frame_no - f0), (unsigned long long)scene, (unsigned long long)skin, (unsigned long long)sten,
+                           (unsigned long long)skin_sten, (unsigned long long)other_sten);
+                    f0 = g_frame_no; scene = skin = sten = skin_sten = other_sten = 0;
+                }
+            }
+        }
         uint64_t seq = mtlr_seq_now();
         *instances = 1;
         bool inst = (streams[0].freq & D3DSTREAMSOURCE_INDEXEDDATA) != 0;
