@@ -72,3 +72,7 @@ static inline uint32_t sm3_length(const uint32_t *t) {
 extern "C"
 #endif
 char *sm3msl_convert(const uint32_t *tokens, uint32_t ntokens, Sm3ShaderInfo *info, char *err, size_t errlen);
+#ifdef __cplusplus
+extern "C"
+#endif
+void sm3msl_check_inputs(const char *msl, Sm3ShaderInfo *io);   // a cached shader's vertex inputs, checked against its source

@@ -76,6 +76,32 @@ void scan_tokens(const std::vector<uint32_t> &t, Info &info) {
     }
 }
 
+// The vertex inputs as the converted shader declares them ("float4 v0_position0 [[attribute(0)]];"). Shader model 1
+// instructions carry no length in their opcode token, so scan_tokens can lose its place in such a shader and miss its
+// declarations; the renderer then leaves the attribute out of the vertex descriptor and the pipeline is refused
+// ("Vertex attribute v0_position0(0) is missing from the vertex descriptor"). For shader model 1 the list is taken
+// from here; for later models anything the scan missed is added.
+void inputs_from_msl(const std::string &msl, Info &info) {
+    static const char *const names[14] = {"position", "blendweight", "blendindices", "normal", "psize", "texcoord", "tangent",
+                                          "binormal", "tessfactor", "positiont", "color", "fog", "depth", "sample"};
+    std::regex field(R"(\n\s*\w+ v(\d+)_([a-z]+)(\d*) \[\[attribute\((\d+)\)\]\];)");
+    std::vector<Decl> found;
+    for (std::sregex_iterator it(msl.begin(), msl.end(), field), end; it != end; ++it) {
+        std::string sem = (*it)[2].str(), idx = (*it)[3].str();
+        int usage = -1;
+        for (int u = 0; u < 14; u++) if (sem == names[u]) usage = u;
+        if (usage < 0) continue;
+        found.push_back({(uint32_t)std::stoul((*it)[4].str()), (uint32_t)usage, idx.empty() ? 0u : (uint32_t)std::stoul(idx)});
+    }
+    if (found.empty()) return;
+    if (info.major < 2) { info.inputs = found; return; }
+    for (const Decl &d : found) {
+        bool have = false;
+        for (const Decl &h : info.inputs) if (h.reg == d.reg) have = true;
+        if (!have) info.inputs.push_back(d);
+    }
+}
+
 bool convert(const std::vector<uint32_t> &tokens, Info &info, std::string &msl, std::string &err) {
     ir::Builder builder;
     util::ByteReader reader(tokens.data(), tokens.size() * 4);
@@ -189,6 +215,7 @@ extern "C" char *sm3msl_convert(const uint32_t *tokens, uint32_t ntokens, Sm3Sha
     info.name = nm;
     std::string msl, e;
     if (!convert(t, info, msl, e)) { if (err) snprintf(err, errlen, "%s", e.c_str()); return nullptr; }
+    if (info.stage == SM3_STAGE_VERTEX) inputs_from_msl(msl, info);
     if (info.stage == SM3_STAGE_VERTEX) msl = scale_inputs(msl, info.name);
     else msl = alpha_test_variant(msl);
     memset(out, 0, sizeof *out);
@@ -200,6 +227,18 @@ extern "C" char *sm3msl_convert(const uint32_t *tokens, uint32_t ntokens, Sm3Sha
     out->noutputs = (uint8_t)std::min<size_t>(info.outputs.size(), SM3_MAX_IO);
     for (int k = 0; k < out->noutputs; k++) out->outputs[k] = {(uint8_t)info.outputs[k].reg, (uint8_t)info.outputs[k].usage, (uint8_t)info.outputs[k].index};
     return strdup(msl.c_str());
+}
+
+// A shader's information read back from the renderer's on-disk cache: its vertex inputs are checked against the
+// converted source again, so information stored before inputs_from_msl existed is put right without a new conversion.
+extern "C" void sm3msl_check_inputs(const char *msl, Sm3ShaderInfo *io) {
+    if (!msl || !io || io->stage != SM3_STAGE_VERTEX) return;
+    Info info;
+    info.major = io->major;
+    for (int k = 0; k < io->ninputs; k++) info.inputs.push_back({io->inputs[k].reg, io->inputs[k].usage, io->inputs[k].index});
+    inputs_from_msl(msl, info);
+    io->ninputs = (uint8_t)std::min<size_t>(info.inputs.size(), SM3_MAX_IO);
+    for (int k = 0; k < io->ninputs; k++) io->inputs[k] = {(uint8_t)info.inputs[k].reg, (uint8_t)info.inputs[k].usage, (uint8_t)info.inputs[k].index};
 }
 
 #ifndef SM3MSL_LIB
@@ -223,6 +262,7 @@ int main(int argc, char **argv) {
         info.name = nm;
         std::string msl, err;
         if (!convert(tokens, info, msl, err)) { fprintf(stderr, "%s: %s\n", argv[a], err.c_str()); bad++; continue; }
+        if (info.stage == SM3_STAGE_VERTEX) inputs_from_msl(msl, info);
         if (info.stage == SM3_STAGE_VERTEX) msl = scale_inputs(msl, info.name);
         else msl = alpha_test_variant(msl);
         std::ofstream(out + "/" + info.name + ".metal") << msl;

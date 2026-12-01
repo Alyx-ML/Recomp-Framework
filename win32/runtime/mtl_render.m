@@ -245,7 +245,10 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
         snprintf(bp, sizeof bp, "%s/shaders/%s.bin", rt_data_dir, name);
         if (access(bp, R_OK)) [[NSData dataWithBytes:tokens length:ntokens * 4] writeToFile:@(bp) atomically:YES];
     }
-    if (cached) { memcpy(&info, id_.bytes, sizeof info); info.function = strdup(name); msl = strdup(cached.UTF8String); }
+    if (cached) {
+        memcpy(&info, id_.bytes, sizeof info); info.function = strdup(name); msl = strdup(cached.UTF8String);
+        sm3msl_check_inputs(msl, &info);   // inputs a shader model 1 shader's stored information may lack
+    }
     else {
         char err[256] = "";
         msl = sm3msl_convert(tokens, ntokens, &info, err, sizeof err);
