@@ -31,8 +31,8 @@ void rt_dinput_key(uint8_t dik, int down) {
     if (nt != kq_head) { kq[kq_tail] = (KeyEv){dik, (uint8_t)(down ? 0x80 : 0), 0, kseq++}; kq_tail = nt; }
     pthread_mutex_unlock(&kmu);
 }
-int rt_dinput_key_down(int dik) { return dik >= 0 && dik < 256 && (dik_state[dik] & 0x80); }   // for game code (FNVX)
-// Script control of input (FNVX's TapKey/HoldKey/DisableKey): keys 0-255 are DIK scan codes, 256-263 mouse buttons.
+int rt_dinput_key_down(int dik) { return dik >= 0 && dik < 256 && (dik_state[dik] & 0x80); }   // for game code (FNV-Mac-Extension)
+// Script control of input (FNV-Mac-Extension's TapKey/HoldKey/DisableKey): keys 0-255 are DIK scan codes, 256-263 mouse buttons.
 // Held keys read as down, a tap reads as down for the next two state reads (and queues a press and a release), a
 // disabled key reads as up and its events are dropped.
 static uint8_t key_hold[264], key_tap[264], key_off[264];
