@@ -304,6 +304,41 @@ static void layer_report(NSWindow *w, const char *when) {
 }
 @end
 
+// The game's window. Fullscreen is macOS's own (a fullscreen Space) unless RT_BORDERLESS_FULLSCREEN is set: then the
+// window loses its frame and covers the screen instead, with the Dock and the menu bar hidden. macOS turns Game Mode on
+// for a game app in a fullscreen Space, and then holds it to the display's refresh rate even with display sync off; a
+// window covering the screen is not a fullscreen Space. (A window without a title bar can't take the keyboard unless
+// it says it can.)
+@interface RtWindow : NSWindow
+@property BOOL rtCovers;                      // borderless fullscreen is on
+@property NSRect rtSavedFrame;
+@property NSWindowStyleMask rtSavedMask;
+@end
+@implementation RtWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
+// The game's window comes to the front of every app's windows, and the app becomes the active one. A request to
+// activate can be turned down when another app is in front (an app started from the Finder whose first window, the
+// settings window, has closed since): the window is ordered front regardless, and the request is made again for a
+// few seconds while the app is still not active.
+static void bring_forward(NSWindow *win) {
+    void (^go)(void) = ^{
+        [win orderFrontRegardless]; [win makeKeyWindow];
+        [NSApp activateIgnoringOtherApps:YES];
+        [NSRunningApplication.currentApplication activateWithOptions:NSApplicationActivateAllWindows];
+    };
+    go();
+    for (int k = 1; k <= 4; k++)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(k * 0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!NSApp.isActive || !win.isKeyWindow) { rt_log("[cocoa] the game's window is not in front yet (app active %d, key %d): asking again", NSApp.isActive, win.isKeyWindow); go(); }
+        });
+}
+static int borderless_fullscreen(void) { static int v = -1; if (v < 0) v = getenv("RT_BORDERLESS_FULLSCREEN") != NULL; return v; }
+static int window_is_fullscreen(NSWindow *w) {
+    return w && ((w.styleMask & NSWindowStyleMaskFullScreen) || ([w isKindOfClass:RtWindow.class] && ((RtWindow *)w).rtCovers));
+}
+
 static NSMutableDictionary<NSNumber *, NSWindow *> *windows;
 
 // called from the game thread; returns the window's CAMetalLayer (retained)
@@ -313,7 +348,7 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h) {
     dispatch_sync(dispatch_get_main_queue(), ^{
         if (!windows) windows = [NSMutableDictionary new];
         NSRect r = NSMakeRect(0, 0, w, h);
-        NSWindow *win = [[NSWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+        NSWindow *win = [[RtWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                               NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                                                       backing:NSBackingStoreBuffered defer:NO];
         win.title = t;
@@ -339,7 +374,7 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h) {
         } else {
             [win makeKeyAndOrderFront:nil];
             [win makeFirstResponder:v];
-            [NSApp activateIgnoringOtherApps:YES];
+            bring_forward(win);
         }
         windows[@(hwnd)] = win;
         layer = (CAMetalLayer *)v.layer;
@@ -394,14 +429,34 @@ int rt_cocoa_set_fullscreen(uint32_t hwnd, int on) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSWindow *win = windows[@(hwnd)];
         if (!win) return;
+        if (borderless_fullscreen() && [win isKindOfClass:RtWindow.class] && !(win.styleMask & NSWindowStyleMaskFullScreen)) {
+            RtWindow *rw = (RtWindow *)win;
+            if (on && !rw.rtCovers) {
+                rt_log("[cocoa] the game asks for fullscreen on: the window covers the screen (borderless)");
+                rw.rtSavedFrame = win.frame; rw.rtSavedMask = win.styleMask; rw.rtCovers = YES;
+                win.styleMask = NSWindowStyleMaskBorderless;
+                NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+                [win setFrame:(win.screen ?: NSScreen.mainScreen).frame display:YES];
+                [win makeKeyAndOrderFront:nil]; [win makeFirstResponder:win.contentView];
+                if (!rt_background()) bring_forward(win);
+            } else if (!on && rw.rtCovers) {
+                rt_log("[cocoa] the game asks for fullscreen off: the window gets its frame back");
+                rw.rtCovers = NO;
+                NSApp.presentationOptions = NSApplicationPresentationDefault;
+                win.styleMask = rw.rtSavedMask;
+                [win setFrame:rw.rtSavedFrame display:YES];
+                [win makeKeyAndOrderFront:nil]; [win makeFirstResponder:win.contentView];
+            }
+            return;
+        }
         int is = (win.styleMask & NSWindowStyleMaskFullScreen) != 0;
-        if (is != (on != 0)) { rt_log("[cocoa] the game asks for fullscreen %s (last key event: %s)", on ? "on" : "off", last_key); [win toggleFullScreen:nil]; }
+        if (is != (on != 0)) { rt_log("[cocoa] the game asks for fullscreen %s (last key event: %s)", on ? "on" : "off", last_key); [win toggleFullScreen:nil]; if (on && !rt_background()) bring_forward(win); }
     });
     return 1;
 }
 int rt_cocoa_is_fullscreen(uint32_t hwnd) {
     __block int r = 0;
-    dispatch_sync(dispatch_get_main_queue(), ^{ NSWindow *w = windows[@(hwnd)]; r = w && (w.styleMask & NSWindowStyleMaskFullScreen); });
+    dispatch_sync(dispatch_get_main_queue(), ^{ NSWindow *w = windows[@(hwnd)]; r = window_is_fullscreen(w); });
     return r;
 }
 
