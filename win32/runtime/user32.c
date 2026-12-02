@@ -11,13 +11,20 @@ void rt_cocoa_set_size(uint32_t hwnd, int w, int h);
 void rt_cocoa_screen_size(int *w, int *h);
 extern uint8_t rt_keys[256];
 extern int rt_mouse_x, rt_mouse_y;
-typedef struct { int used; void *layer; uint32_t wndproc, style, exstyle; int x, y, w, h; int visible; char title[128];
+typedef struct { int used; void *layer; uint32_t wndproc, style, exstyle, parent; int x, y, w, h; int visible; char title[128];
                  struct { char k[32]; uint32_t v; } props[16]; uint32_t userdata; pthread_t owner; } Wnd;
 static WClass classes[64]; static int nclasses;
 static Wnd wnds[64];
 #define HWND_OF(i) (0x00010000u + 0x10u * (uint32_t)(i))
 static Wnd *wget(uint32_t h) { uint32_t i = (h - 0x10000u) / 0x10; return (h >= 0x10000u && i < 64 && wnds[i].used) ? &wnds[i] : NULL; }
-void *rt_window_layer(uint32_t h) { Wnd *w = wget(h); return w ? w->layer : NULL; }
+// A child window (WS_CHILD) has no Mac window of its own: its pixels are in its top-level ancestor's client area, as
+// on Windows, so it presents through that window's layer. Fallout: New Vegas in windowed mode creates its Direct3D
+// device on a child of its main window; with no layer for the child, every frame was dropped (a black window).
+void *rt_window_layer(uint32_t h) {
+    Wnd *w = wget(h);
+    for (int depth = 0; w && !w->layer && (w->style & 0x40000000u) && depth < 64; depth++) w = wget(w->parent);
+    return w ? w->layer : NULL;
+}
 void rt_window_size(uint32_t h, int *cw, int *ch) { Wnd *w = wget(h); *cw = w ? w->w : 0; *ch = w ? w->h : 0; }
 int rt_screen_w = 1920, rt_screen_h = 1080;
 
@@ -83,13 +90,13 @@ static uint32_t create_window(CPU *c, int wide) {
     int i = 1; while (i < 64 && wnds[i].used) i++;
     if (i == 64) return 0;
     Wnd *w = &wnds[i]; memset(w, 0, sizeof *w);
-    w->used = 1; w->owner = pthread_self(); w->exstyle = exst; w->style = style; w->wndproc = k ? k->wndproc : 0;
+    w->used = 1; w->owner = pthread_self(); w->exstyle = exst; w->style = style; w->parent = ARG(8); w->wndproc = k ? k->wndproc : 0;
     w->x = (int32_t)ARG(4); w->y = (int32_t)ARG(5); w->w = (int32_t)ARG(6); w->h = (int32_t)ARG(7);
     if (w->w <= 0 || (uint32_t)w->w == 0x80000000u) w->w = 1280;
     if (w->h <= 0 || (uint32_t)w->h == 0x80000000u) w->h = 720;
     snprintf(w->title, sizeof w->title, "%s", t);
     uint32_t h = HWND_OF(i);
-    rt_log("[user32] CreateWindow \"%s\" class %s %dx%d -> 0x%x", t, cname, w->w, w->h, h);
+    rt_log("[user32] CreateWindow \"%s\" class %s %dx%d style 0x%x parent 0x%x -> 0x%x", t, cname, w->w, w->h, style, w->parent, h);
     if (!(style & 0x40000000u)) {   // top-level (not WS_CHILD)
         extern uint64_t rt_last_surface_hwnd;
         w->layer = rt_cocoa_create_window(h, t, w->w, w->h);
