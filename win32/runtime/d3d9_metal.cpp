@@ -128,11 +128,13 @@ struct Surface : Obj<DefSurface9> {
     MtlTex tex = 0; D3DFORMAT format; uint32_t w, h, level = 0, face = 0, usage = 0, samples = 1; bool null_rt = false;
     bool owns = false;                            // standalone (depth surface, back buffer wrapper): destroys tex
     bool scaled = false; uint32_t pw = 0, ph = 0;  // render scale: the GPU texture is pw x ph (w x h is what the game sees)
-    Surface *twin = nullptr;                      // render scale: this depth surface at the other scale (owned)
+    // render scale: this depth surface at another scale or size (owned; Device::depth_for_targets). Two: a frame can
+    // alternate between two targets that each need one (the scaled scene, the full-size back buffer)
+    Surface *twins[2] = {nullptr, nullptr};
     bool matches(REFIID r) override { return r == __uuidof(IDirect3DSurface9) || r == __uuidof(IDirect3DResource9); }
     ULONG STDMETHODCALLTYPE AddRef() override { return container ? container->AddRef() : Obj::AddRef(); }
     ULONG STDMETHODCALLTYPE Release() override { return container ? container->Release() : Obj::Release(); }
-    ~Surface() override { if (owns && tex) mtlr_tex_destroy(tex); if (twin) twin->Release(); }
+    ~Surface() override { if (owns && tex) mtlr_tex_destroy(tex); for (Surface *t : twins) if (t) t->Release(); }
     D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override { return D3DRTYPE_SURFACE; }
     HRESULT STDMETHODCALLTYPE GetDesc(D3DSURFACE_DESC *d) override {
         if (!d) return D3DERR_INVALIDCALL;
@@ -492,9 +494,13 @@ struct Device : Obj<DefDevice9> {
     MtlTex upscale_scene(Texture *x);
     // temporal upscaling will run (render scale below 1, RT_TAA not 0): decided before the scene's targets are made
     bool temporal_wanted() const { const char *e = getenv("RT_TAA"); return rscale < 1.f && !(e && *e == '0'); }
+    // the size the game renders its scene at when that isn't the back buffer's (rt_game_scene_size: a letterboxed
+    // scene, as Fallout: New Vegas draws a 1280x720 scene into a 1280x800 fullscreen back buffer); 0: the back buffer's
+    uint32_t scene_w = 0, scene_h = 0;
     bool scaled_size(uint32_t w, uint32_t h, DWORD usage, uint32_t *pw, uint32_t *ph) const {
         *pw = w; *ph = h;
-        if (rscale >= 1.f || !(usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) || w != pp.BackBufferWidth || h != pp.BackBufferHeight) return false;
+        bool screen = (w == pp.BackBufferWidth && h == pp.BackBufferHeight) || (scene_w && w == scene_w && h == scene_h);
+        if (rscale >= 1.f || !(usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) || !screen) return false;
         *pw = std::max(1u, (uint32_t)lroundf((float)w * rscale)); *ph = std::max(1u, (uint32_t)lroundf((float)h * rscale));
         return true;
     }
@@ -514,19 +520,25 @@ struct Device : Obj<DefDevice9> {
         mtlr_set_viewport((float)vp.X * kx + jx, (float)vp.Y * ky + jy, (float)vp.Width * kx, (float)vp.Height * ky, vp.MinZ, vp.MaxZ);
     }
     // render scale: a scaled color target with a full-size depth surface (or the other way round) can't share a
-    // pass; such a pair gets the depth surface's twin at the color target's scale (Fallout: New Vegas draws the
-    // Pip-Boy screen into a screen-sized target with the back buffer's depth). The twin's contents are its own.
+    // pass; such a pair gets the depth surface's twin at the color target's scale and size (Fallout: New Vegas draws
+    // the Pip-Boy screen into a screen-sized target with the back buffer's depth). The twin's contents are its own.
+    // A depth surface larger than its color target is valid in Direct3D 9: unscaled, the pair shares a pass as it is.
+    // But at different scales the pass covered only the smaller of the two (FNV's letterboxed 1280x720 scene with its
+    // scaled 1280x800 depth: the scene drawn into a corner); and a scaled scene needs a depth of its own size for
+    // temporal upscaling (MetalFX takes the depth at the color's size).
     Surface *depth_for_targets() {
         const Surface *c = rt[0] && !rt[0]->null_rt ? rt[0] : nullptr;
-        if (!ds || !c || ds->scaled == c->scaled || ds->w != c->w || ds->h != c->h) return ds;
-        if (!ds->twin || ds->twin->scaled != c->scaled) {
-            if (ds->twin) { ds->twin->Release(); ds->twin = nullptr; }
-            IDirect3DSurface9 *t = nullptr;
-            if (FAILED(standalone_surface(ds->w, ds->h, ds->format, D3DUSAGE_DEPTHSTENCIL, &t, ds->samples, c->scaled ? 1 : 0))) return ds;
-            ds->twin = static_cast<Surface *>(t);
-            static int n; if (n++ < 4) rt_log("[d3dm] render scale: %s depth twin %ux%u for a %s target", c->scaled ? "scaled" : "full-size", ds->twin->pw, ds->twin->ph, c->scaled ? "scaled" : "full-size");
-        }
-        return ds->twin;
+        if (!ds || !c) return ds;
+        bool same_size = ds->w == c->w && ds->h == c->h;
+        if (ds->scaled == c->scaled && (same_size || !c->scaled)) return ds;
+        for (Surface *t : ds->twins) if (t && t->scaled == c->scaled && t->w == c->w && t->h == c->h) return t;
+        IDirect3DSurface9 *t = nullptr;
+        if (FAILED(standalone_surface(c->w, c->h, ds->format, D3DUSAGE_DEPTHSTENCIL, &t, ds->samples, c->scaled ? 1 : 0))) return ds;
+        if (ds->twins[1]) ds->twins[1]->Release();   // the older of the two goes
+        ds->twins[1] = ds->twins[0]; ds->twins[0] = static_cast<Surface *>(t);
+        static int n; if (n++ < 4) rt_log("[d3dm] render scale: %s depth twin %ux%u for a %s %ux%u target", c->scaled ? "scaled" : "full-size", ds->twins[0]->pw, ds->twins[0]->ph,
+                                          c->scaled ? "scaled" : "full-size", c->w, c->h);
+        return ds->twins[0];
     }
     static void scale_rect(const Surface *s, int r[4]) {
         if (!s->scaled || !s->w || !s->h) return;
@@ -1542,6 +1554,9 @@ HRESULT Texture::unlock(uint32_t face, uint32_t l) {
 // The game's camera for temporal upscaling: its world-to-clip matrix (row-major, clip = M (x, y, z, 1), D3D clip
 // space: depth z/w in 0..1), this frame's, unjittered. A game that can't tell returns 0 (spatial upscaling then).
 extern "C" __attribute__((weak)) int rt_game_view_proj(float m[16]) { (void)m; return 0; }
+// The size the game renders its 3D scene at, when it can tell: render scale then scales targets of that size too, not
+// only the back buffer's (a game that letterboxes its scene into a back buffer of another shape). 0: not available.
+extern "C" __attribute__((weak)) int rt_game_scene_size(uint32_t *w, uint32_t *h) { (void)w; (void)h; return 0; }
 // The game's camera as a frame: position (world), dir, up and right (unit vectors), and its frustum (left, right,
 // top, bottom at distance 1, near, far) such that clip x = (2 x - (r + l) d) / (r - l) of view coordinates (x right,
 // y up, d along dir), D3D depth f (d - n) / ((f - n) d). Motion vectors come from it when the game gives it (more
@@ -1810,6 +1825,14 @@ HRESULT Device::setup_output(D3DPRESENT_PARAMETERS *p) {
     if (p->BackBufferFormat == D3DFMT_UNKNOWN) p->BackBufferFormat = D3DFMT_X8R8G8B8;
     if (!p->BackBufferCount) p->BackBufferCount = 1;
     pp = *p;
+    {   // a scene smaller than the back buffer (letterboxed): its targets are scaled too
+        uint32_t w = 0, h = 0;
+        scene_w = scene_h = 0;
+        if (rt_game_scene_size(&w, &h) && w && h && w <= p->BackBufferWidth && h <= p->BackBufferHeight && (w != p->BackBufferWidth || h != p->BackBufferHeight)) {
+            scene_w = w; scene_h = h;
+            rt_log("[d3dm] the scene renders at %ux%u inside the %ux%u back buffer", w, h, p->BackBufferWidth, p->BackBufferHeight);
+        }
+    }
     rt_cocoa_set_fullscreen(hwnd, !p->Windowed);
     // exclusive fullscreen: Windows sizes the device window to the display mode. Without that BLR's window stayed
     // 960x540 (its client rect, cursor clip and mouse coordinates) while it ran at 1920x1080. Claude Opus - 2026-11-28
